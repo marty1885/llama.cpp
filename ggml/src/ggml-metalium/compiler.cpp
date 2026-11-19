@@ -115,6 +115,15 @@ public:
         if (a->view_src != nullptr) {
             return false;
         }
+        // The fold kernel only handles a single 2D [vocab, embed] table with tile-aligned dims,
+        // gathered by a flat index vector. Anything else (batched sources, odd sizes) must not be
+        // claimed here, or EmbeddingFold's validator aborts; let it fall back instead.
+        if (a->ne[2] != 1 || a->ne[3] != 1 || a->ne[0] % 32 != 0 || a->ne[1] % 32 != 0) {
+            return false;
+        }
+        if (b->ne[1] != 1 || b->ne[2] != 1 || b->ne[3] != 1) {
+            return false;
+        }
         return true;
     }
 

@@ -56,6 +56,7 @@ target_link_libraries(ggml-metalium PRIVATE
     $ENV{TT_METAL_HOME}/build/ttnn/_ttnncpp.so
 
     ggml-base
+    ggml-cpu
 )
 
 if(GGML_METALIUM_EMBED_KERNELS)

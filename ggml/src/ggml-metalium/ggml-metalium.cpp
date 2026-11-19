@@ -1,4 +1,4 @@
-#include "build_Release/include/tt-metalium/experimental/tensor/tensor_types.hpp"
+#include "tt-metalium/experimental/tensor/tensor_types.hpp"
 #include "fmt/base.h"
 #include "ggml-backend-impl.h"
 #include "ggml-backend.h"

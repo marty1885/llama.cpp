@@ -282,8 +282,10 @@ static void metalium_backend_runtime_free(MetaliumBackendRuntime * runtime);
 ///////////////////////////////////////////////////////////////////////////////////////////////////////
 
 static tt::tt_metal::DataType ggml2tt_type_internal(ggml_type ggtype, tt::ARCH arch) {
-    // This table is consulted to map GGML types to TT types dueing tensor creation
-    if(arch == tt::ARCH::WORMHOLE_B0) {
+    // This table is consulted to map GGML types to TT types dueing tensor creation.
+    // Blackhole's Tensix FPU/packer support the same tile formats as Wormhole B0
+    // (BFLOAT16, BFLOAT8_B, BFLOAT4_B, UINT32), so both architectures share one table.
+    if(arch == tt::ARCH::WORMHOLE_B0 || arch == tt::ARCH::BLACKHOLE) {
         // NOTE: size is deduced from the entries below (NOT GGML_TYPE_COUNT) on purpose. If GGML
         // adds new types, they fall past the end of this table and the guard below maps them to
         // INVALID - the backend keeps working and simply rejects the unknown type instead of
@@ -3599,6 +3601,9 @@ static uint64_t metalium_reorder_estimated_device_bytes(const ggml_tensor * tens
     if(tensor == nullptr || ggml_nelements(tensor) == 0) {
         return 0;
     }
+    // DRAM channel count used to estimate interleaved row-major padding: Wormhole B0 has 12
+    // banks exposed as 6 channels, Blackhole p150 exposes 8. (p100a has fewer enabled channels;
+    // this is only an allocation-size estimate, so over-estimating is safe.)
     const int64_t memory_channels = arch == tt::ARCH::WORMHOLE_B0 ? 6 : 8;
     // integer types are allocated row major, but TT flavored row major
     if(is_integer_type(tensor->type)) {
@@ -4865,8 +4870,13 @@ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_metalium_reg()
         if(!g_debug_flags.disable_program_cache) {
             ttnn::enable_program_cache(*device);
         }
-        // Limit device support to the ones I own (GS is removed as TTNN dropped support)
-        GGML_ASSERT(device->arch() == tt::ARCH::WORMHOLE_B0);
+        // Supported: Wormhole B0 and Blackhole (p100a/p150a/p150b/p300). Grayskull was removed
+        // as TTNN dropped support.
+        if(device->arch() != tt::ARCH::WORMHOLE_B0 && device->arch() != tt::ARCH::BLACKHOLE) {
+            GGML_LOG_ERROR("Metalium: unsupported Tenstorrent architecture %s on device %d\n",
+                tt::arch_to_str(device->arch()).c_str(), device_id);
+            GGML_ABORT("Metalium: unsupported Tenstorrent architecture");
+        }
         dev_ctx->device = device;
         dev_ctx->device_id = device_id;
         dev_ctx->name = "METALIUM" + std::to_string(device_id);

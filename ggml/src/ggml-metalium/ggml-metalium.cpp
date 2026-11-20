@@ -4457,8 +4457,60 @@ static bool ggml_backend_metalium_device_supports_op(ggml_backend_dev_t device, 
 }
 
 
+// realize_ggml_view() lowers a GGML_OP_VIEW to a rectangular ttnn::slice computed from view_offs and
+// strides. Views whose offset/strides don't decompose into an in-bounds slice of the source (e.g. a
+// view that starts mid-row and runs into the next row) make ttnn::slice abort. Reject them so the op
+// falls back to the CPU instead of crashing.
+static bool ggml_metalium_view_is_sliceable(const struct ggml_tensor * t) {
+    for (; t != nullptr; t = t->src[0]) {
+        if (t->op != GGML_OP_VIEW) {
+            if (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) {
+                continue;
+            }
+            return true;
+        }
+        const struct ggml_tensor * src = t->src[0];
+        if (src == nullptr) {
+            return true;
+        }
+        size_t remaining = t->view_offs;
+        for (int i = GGML_MAX_DIMS - 1; i >= 0; i--) {
+            if (src->nb[i] == 0) {
+                return false;
+            }
+            const size_t start = remaining / src->nb[i];
+            size_t step = 1;
+            if (t->ne[i] > 1) {
+                // A size-1 dim may carry any stride; only real extents need a whole-number step.
+                step = t->nb[i] / src->nb[i];
+                if (step == 0 || t->nb[i] % src->nb[i] != 0) {
+                    return false;
+                }
+            }
+            const size_t end = start + (size_t)t->ne[i] * step;
+            if (end > (size_t)src->ne[i]) {
+                return false;
+            }
+            remaining %= src->nb[i];
+        }
+        if (remaining != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool ggml_backend_metalium_device_supports_op_internal(ggml_backend_dev_t device, const struct ggml_tensor * op) {
     GGML_ASSERT(op != NULL);
+    for (int i = -1; i < GGML_MAX_SRC; i++) {
+        const struct ggml_tensor * t = i < 0 ? op : op->src[i];
+        if (i >= 0 && t == nullptr) {
+            break;
+        }
+        if (!ggml_metalium_view_is_sliceable(t)) {
+            return false;
+        }
+    }
     const struct ggml_tensor * src0 = op->src[0];
     const struct ggml_tensor * src1 = op->src[1];
     ggml_backend_metalium_device_context * ctx = (ggml_backend_metalium_device_context *)device->context;

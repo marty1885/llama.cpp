@@ -2664,11 +2664,8 @@ static bool ggml_backend_metalium_can_flash_attn(const struct ggml_tensor * dst)
     if(dst->src[4]) {
         return false;
     }
-    // EXPERIMENT: trimming the padded mask requires a TILE-aligned Q seq length,
-    // otherwise the mask slice faults on device. Restrict to Sq % 32 == 0 for now.
-    if(q->ne[1] % 32 != 0) {
-        return false;
-    }
+    // A non-tile-aligned Q seq length (e.g. Sq=1 during decode) is handled in the dispatch by
+    // trimming the padded mask in ROW_MAJOR layout, where a partial-tile slice is safe.
     int64_t b = q->ne[1];
     // Either we don't need to broadcast or we broadcast for them
     if(mask && mask->ne[2] != 1 && !(mask->ne[3] == 1 || mask->ne[3] == b)) {
@@ -2738,10 +2735,19 @@ static void ggml_backend_metalium_flash_attn(ggml_backend_metalium_context * ctx
         // requires mask Sq == Q Sq, so trim the padded rows.
         const auto ms = mt.logical_shape();
         if((uint32_t)ms[2] != Sq) {
-            mt = ggml_metalium_narrow_single_dim_or_slice(mt,
-                ttsl::SmallVector<uint32_t>{0u, 0u, 0u, 0u},
-                ttsl::SmallVector<uint32_t>{(uint32_t)ms[0], (uint32_t)ms[1], Sq, (uint32_t)ms[3]},
-                ttsl::SmallVector<uint32_t>{1u, 1u, 1u, 1u});
+            const ttsl::SmallVector<uint32_t> begins{0u, 0u, 0u, 0u};
+            const ttsl::SmallVector<uint32_t> ends{(uint32_t)ms[0], (uint32_t)ms[1], Sq, (uint32_t)ms[3]};
+            const ttsl::SmallVector<uint32_t> steps{1u, 1u, 1u, 1u};
+            if(Sq % 32 == 0) {
+                mt = ggml_metalium_narrow_single_dim_or_slice(mt, begins, ends, steps);
+            } else {
+                // Slicing a TILE tensor to a partial tile of rows faults on device; do the trim in
+                // ROW_MAJOR (cheap: the mask is only Sq_pad x n_kv) and re-tilize. SDPA ignores the
+                // zero rows tilize pads back in, since they lie beyond Q's logical Sq.
+                auto rm = mt.layout() == ttnn::TILE_LAYOUT ? ttnn::untilize(mt) : mt;
+                rm = ttnn::slice(rm, begins, ends, steps);
+                mt = ttnn::tilize_with_zero_padding(rm);
+            }
         }
         mask_tensor = mt;
     }

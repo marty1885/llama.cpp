@@ -4504,44 +4504,69 @@ static bool ggml_backend_metalium_device_supports_op(ggml_backend_dev_t device, 
 }
 
 
-// realize_ggml_view() lowers a GGML_OP_VIEW to a rectangular ttnn::slice computed from view_offs and
-// strides. Views whose offset/strides don't decompose into an in-bounds slice of the source (e.g. a
-// view that starts mid-row and runs into the next row) make ttnn::slice abort. Reject them so the op
-// falls back to the CPU instead of crashing.
+// realize_ggml_view() realizes a GGML_OP_VIEW through one of several paths: a reshape (offset 0, same
+// element count), a flat sub-range (1-D source or 1-D contiguous view), a row-aligned flat range, or
+// a generic rectangular ttnn::slice. Only the last two can be handed indices the device rejects (a
+// view that starts mid-row and runs into the next row makes ttnn::slice abort). Mirror those checks
+// here so such ops fall back to the CPU instead of crashing.
+static bool ggml_metalium_view_is_realizable(const struct ggml_tensor * t) {
+    const struct ggml_tensor * src = t->src[0];
+    if (src == nullptr) {
+        return true;
+    }
+    const size_t offset = t->view_offs;
+    // reshape written as a view
+    if (offset == 0 && ggml_nelements(src) == ggml_nelements(t)) {
+        return true;
+    }
+    // flat 1-D source sliced then reshaped
+    if (ggml_n_dims(src) == 1 && ggml_n_dims(t) > 1) {
+        return offset / ggml_type_size(src->type) + ggml_nelements(t) <= ggml_nelements(src);
+    }
+    // 1-D contiguous sub-range of a contiguous source
+    if (ggml_n_dims(t) == 1 && ggml_is_contiguous(t) && ggml_is_contiguous(src)) {
+        return offset / ggml_type_size(src->type) + ggml_nelements(t) <= ggml_nelements(src);
+    }
+    // per-dim slice parameters, exactly as realize_ggml_view() derives them
+    size_t start[GGML_MAX_DIMS], step[GGML_MAX_DIMS];
+    bool any_zero_step = false;
+    size_t remaining = offset;
+    for (int i = GGML_MAX_DIMS - 1; i >= 0; i--) {
+        if (src->nb[i] == 0) {
+            return false;
+        }
+        start[i] = remaining / src->nb[i];
+        step[i]  = t->nb[i] / src->nb[i];
+        any_zero_step |= step[i] == 0;
+        remaining %= src->nb[i];
+    }
+    // contiguous view whose per-dim step degenerated: realized as a row-aligned flat range
+    if (ggml_is_contiguous(t) && any_zero_step) {
+        const struct ggml_tensor * root = t->view_src != nullptr ? t->view_src : src;
+        const size_t row = (size_t)root->ne[0];
+        const size_t off_e = offset / ggml_type_size(src->type);
+        return row != 0 && off_e % row == 0 && (size_t)ggml_nelements(t) % row == 0;
+    }
+    // generic rectangular slice: every dim must stay inside the source
+    if (remaining != 0) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+        if (step[i] == 0 || start[i] + (size_t)t->ne[i] * step[i] > (size_t)src->ne[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool ggml_metalium_view_is_sliceable(const struct ggml_tensor * t) {
     for (; t != nullptr; t = t->src[0]) {
-        if (t->op != GGML_OP_VIEW) {
-            if (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) {
-                continue;
-            }
-            return true;
-        }
-        const struct ggml_tensor * src = t->src[0];
-        if (src == nullptr) {
-            return true;
-        }
-        size_t remaining = t->view_offs;
-        for (int i = GGML_MAX_DIMS - 1; i >= 0; i--) {
-            if (src->nb[i] == 0) {
+        if (t->op == GGML_OP_VIEW) {
+            if (!ggml_metalium_view_is_realizable(t)) {
                 return false;
             }
-            const size_t start = remaining / src->nb[i];
-            size_t step = 1;
-            if (t->ne[i] > 1) {
-                // A size-1 dim may carry any stride; only real extents need a whole-number step.
-                step = t->nb[i] / src->nb[i];
-                if (step == 0 || t->nb[i] % src->nb[i] != 0) {
-                    return false;
-                }
-            }
-            const size_t end = start + (size_t)t->ne[i] * step;
-            if (end > (size_t)src->ne[i]) {
-                return false;
-            }
-            remaining %= src->nb[i];
-        }
-        if (remaining != 0) {
-            return false;
+        } else if (t->op != GGML_OP_RESHAPE && t->op != GGML_OP_PERMUTE && t->op != GGML_OP_TRANSPOSE) {
+            return true;
         }
     }
     return true;

@@ -2664,6 +2664,11 @@ static bool ggml_backend_metalium_can_flash_attn(const struct ggml_tensor * dst)
     if(q->ne[0] % 32 != 0 || k->ne[0] % 32 != 0 || v->ne[0] % 32 != 0) {
         return false;
     }
+    // ttnn SDPA (non-MLA) requires one head dim for Q, K and V ("K and V hidden dim must match").
+    // Models with a different V head dim (e.g. DeepSeek-style K=192/V=128) fall back to the CPU.
+    if(k->ne[0] != q->ne[0] || v->ne[0] != q->ne[0]) {
+        return false;
+    }
     // EXPERIMENT (prefill SDPA): attention sinks (src[4]) are not forwarded; reject.
     if(dst->src[4]) {
         return false;

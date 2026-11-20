@@ -185,12 +185,34 @@ static void dump_ggml_tensor_meta(const ggml_tensor* ggtensor)
     }
 }
 
+// Math fidelity for TTNN compute (matmul etc.). HiFi4 is exact-as-possible but takes 4 passes per
+// multiply; HiFi2/LoFi are what Tenstorrent's own models use for BFLOAT8_B/BFLOAT4_B weights.
+// Override with GGML_METALIUM_MATH_FIDELITY=lofi|hifi2|hifi3|hifi4 (default hifi4, unchanged).
+static tt::tt_metal::MathFidelity ggml_metalium_math_fidelity() {
+    static const tt::tt_metal::MathFidelity fidelity = []() {
+        const char* v = std::getenv("GGML_METALIUM_MATH_FIDELITY");
+        if (v == nullptr) {
+            return tt::tt_metal::MathFidelity::HiFi4;
+        }
+        std::string s(v);
+        std::transform(s.begin(), s.end(), s.begin(), ::tolower);
+        if (s == "lofi")  return tt::tt_metal::MathFidelity::LoFi;
+        if (s == "hifi2") return tt::tt_metal::MathFidelity::HiFi2;
+        if (s == "hifi3") return tt::tt_metal::MathFidelity::HiFi3;
+        if (s != "hifi4") {
+            fmt::println(stderr, "GGML_METALIUM_MATH_FIDELITY: unknown value '{}', using hifi4", v);
+        }
+        return tt::tt_metal::MathFidelity::HiFi4;
+    }();
+    return fidelity;
+}
+
 ttnn::DeviceComputeKernelConfig make_compute_kernel_config(ttnn::IDevice* device)
 {
     ttnn::DeviceComputeKernelConfig cfg;
     if (device->arch() == tt::ARCH::WORMHOLE_B0 || device->arch() == tt::ARCH::BLACKHOLE) {
         cfg = ttnn::WormholeComputeKernelConfig{
-            .math_fidelity = tt::tt_metal::MathFidelity::HiFi4,
+            .math_fidelity = ggml_metalium_math_fidelity(),
             .math_approx_mode = false,
             .fp32_dest_acc_en = false,
             .packer_l1_acc = false

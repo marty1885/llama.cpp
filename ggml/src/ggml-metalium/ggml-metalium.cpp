@@ -2603,10 +2603,14 @@ static bool ggml_backend_metalium_can_flash_attn(const struct ggml_tensor * dst)
         }
         return tensor;
     };
-    const ggml_tensor* q = follow_tensor_upstream(dst->src[0]);
-    const ggml_tensor* k = follow_tensor_upstream(dst->src[1]);
-    const ggml_tensor* v = follow_tensor_upstream(dst->src[2]);
-    const ggml_tensor* mask = follow_tensor_upstream(dst->src[3]);
+    // Check the op's actual inputs. In real models src0..2 are PERMUTEd views; the tensors upstream
+    // of the permute have the head and sequence dims swapped, so checking (or feeding) those mixes
+    // up n_head with n_tokens (it only looks right when they happen to be equal).
+    GGML_UNUSED(follow_tensor_upstream);
+    const ggml_tensor* q = dst->src[0];
+    const ggml_tensor* k = dst->src[1];
+    const ggml_tensor* v = dst->src[2];
+    const ggml_tensor* mask = dst->src[3];
 
     std::array<float, 3> params;
     memcpy(params.data(), dst->op_params, sizeof(float) * 3);
@@ -2701,10 +2705,14 @@ static void ggml_backend_metalium_flash_attn(ggml_backend_metalium_context * ctx
         }
         return tensor;
     };
-    const ggml_tensor* q = follow_tensor_upstream(dst->src[0]);
-    const ggml_tensor* k = follow_tensor_upstream(dst->src[1]);
-    const ggml_tensor* v = follow_tensor_upstream(dst->src[2]);
-    const ggml_tensor* mask = follow_tensor_upstream(dst->src[3]);
+    // Check the op's actual inputs. In real models src0..2 are PERMUTEd views; the tensors upstream
+    // of the permute have the head and sequence dims swapped, so checking (or feeding) those mixes
+    // up n_head with n_tokens (it only looks right when they happen to be equal).
+    GGML_UNUSED(follow_tensor_upstream);
+    const ggml_tensor* q = dst->src[0];
+    const ggml_tensor* k = dst->src[1];
+    const ggml_tensor* v = dst->src[2];
+    const ggml_tensor* mask = dst->src[3];
 
     std::array<float, 3> params;
     memcpy(params.data(), dst->op_params, sizeof(float) * 3);
@@ -2719,6 +2727,7 @@ static void ggml_backend_metalium_flash_attn(ggml_backend_metalium_context * ctx
     //   k ne[Dk, Nkv, n_head_kv, ne3] -> kt [B, n_head_kv, Sk, Dh]
     //   v ne[Dv, Nkv, n_head_kv, ne3] -> vt [B, n_head_kv, Sk, Dv]   (ggml V not transposed -> matches)
     //   mask ne[Nkv, Nq_pad, m2, m3] -> mt [Bm, NHm, Sq_pad, Sk]
+    // The PERMUTE in each input is realized by realize_ggml_view, giving SDPA's [B, nh, S, D] order.
     // realize_ggml_view already hands back BFLOAT16 tensors (f32/f16 -> bf16),
     // which is exactly what SDPA accepts. GQA (n_head % n_head_kv == 0) is handled
     // natively by SDPA, so K/V are passed without manual head broadcasting.

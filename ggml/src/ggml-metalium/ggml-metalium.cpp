@@ -96,6 +96,7 @@
 #include "soft_max.hpp"
 #include "wkv7.hpp"
 #include "slice_write_folded.hpp"
+#include "set_rows_tiled.hpp"
 
 extern void metalium_register_all_kernel();
 
@@ -1789,6 +1790,49 @@ static bool ggml_backend_metalium_can_set_rows(const struct ggml_tensor * dst)
     return false;
 }
 
+// KV-cache style SET_ROWS: a flat batch of new rows written into a plain (non-view) 2-D TILE bf16
+// tensor. Done in place by a custom kernel that reads the indices on device, unlike
+// ttnn::tosa_scatter which round-trips the whole destination through the host (slow, and illegal
+// during trace capture).
+static bool ggml_metalium_try_set_rows_tiled(
+        const ggml_tensor* dst,
+        const std::shared_ptr<tt::tt_metal::Tensor>& src,
+        const std::shared_ptr<tt::tt_metal::Tensor>& real_dst,
+        ggml_tensor_extra_metalium* dst_meta,
+        ggml_tensor_extra_metalium* real_dst_meta)
+{
+    const ggml_tensor* g_src = dst->src[0];
+    const ggml_tensor* g_idx = dst->src[1];
+    const ggml_tensor* g_dst = dst->src[2];
+    if(g_dst->view_src != nullptr || real_dst_meta == nullptr || real_dst_meta->is_row_folded()) {
+        return false;
+    }
+    if(g_idx->ne[1] != 1 || g_idx->ne[2] != 1 || g_idx->ne[3] != 1 || g_src->ne[2] != 1 || g_src->ne[3] != 1 ||
+       g_dst->ne[2] != 1 || g_dst->ne[3] != 1) {
+        return false;
+    }
+    if(real_dst->storage_type() != tt::tt_metal::StorageType::DEVICE ||
+       real_dst->layout() != ttnn::TILE_LAYOUT || real_dst->dtype() != tt::tt_metal::DataType::BFLOAT16) {
+        return false;
+    }
+    const uint32_t n_tokens = (uint32_t)g_idx->ne[0];
+    auto idx = realize_ggml_view(g_idx);
+    tt::tt_metal::Tensor s = *src;
+    if(s.dtype() != tt::tt_metal::DataType::BFLOAT16) {
+        s = ttnn::typecast(s, tt::tt_metal::DataType::BFLOAT16);
+    }
+    if(s.layout() != ttnn::TILE_LAYOUT) {
+        s = ttnn::tilize_with_zero_padding(s);
+    }
+    if(!ttggml::set_rows_tiled_supported(s, *idx, *real_dst, n_tokens)) {
+        return false;
+    }
+    ttggml::set_rows_tiled(s, *idx, *real_dst, n_tokens);
+    ggml_metalium_store_tensor(dst_meta, real_dst);
+    ggml_metalium_store_tensor(real_dst_meta, real_dst);
+    return true;
+}
+
 static void ggml_backend_metalium_set_rows(ggml_backend_metalium_context * ctx, struct ggml_tensor * dst)
 {
     GGML_UNUSED(ctx);
@@ -1809,6 +1853,9 @@ static void ggml_backend_metalium_set_rows(ggml_backend_metalium_context * ctx, 
     if(idxs->ne[0] == 1 && idxs->ne[1] == 1 && idxs->ne[2] == 1 && idxs->ne[3] == 1 && ggml_n_dims(dst->src[2]) == 1) {
         ggml_metalium_store_tensor(dst_meta, src);
         ggml_metalium_store_tensor(real_dst_meta, src);
+    }
+    else if(ggml_metalium_try_set_rows_tiled(dst, src, real_dst, dst_meta, real_dst_meta)) {
+        // written in place on device (KV-cache fast path)
     }
     else {
         ggml_tensor_extra_metalium* idx_meta = (ggml_tensor_extra_metalium*)idxs->extra;

@@ -340,7 +340,7 @@ static tt::tt_metal::DataType ggml2tt_type_internal(ggml_type ggtype, tt::ARCH a
             /*GGML_TYPE_I8         = */ tt::tt_metal::DataType::INVALID,
             /*GGML_TYPE_I16        = */ tt::tt_metal::DataType::INVALID,
             /*GGML_TYPE_I32        = */ tt::tt_metal::DataType::UINT32, // Yeah not ideal. but don't have support for tilizing int32 on device
-            /*GGML_TYPE_I64        = */ tt::tt_metal::DataType::INVALID,
+            /*GGML_TYPE_I64        = */ tt::tt_metal::DataType::UINT32, // indices (SET_ROWS/GET_ROWS); narrowed on upload
             /*GGML_TYPE_F64        = */ tt::tt_metal::DataType::INVALID,
             /*GGML_TYPE_IQ1_M      = */ tt::tt_metal::DataType::INVALID,
             /*GGML_TYPE_BF16       = */ tt::tt_metal::DataType::BFLOAT16,
@@ -1818,7 +1818,6 @@ static void ggml_backend_metalium_set_rows(ggml_backend_metalium_context * ctx, 
         auto idx2d = idx_meta->tensor->reshape(idx_meta->tensor->logical_shape().to_rank(2));
         auto real_dst3d = real_dst->reshape(real_dst->logical_shape().to_rank(3));
         ttnn::Tensor res = ttnn::tosa_scatter(real_dst3d, ttnn::tilize_with_zero_padding(idx2d), src3d, std::nullopt);
-        fmt::println("res: {}", res.logical_shape());
         res = res.reshape(res.logical_shape().to_rank(4));
         ggml_metalium_store_tensor(dst_meta, res);
         ggml_metalium_store_tensor(real_dst_meta, res);
@@ -2910,6 +2909,20 @@ static void ggml_backend_metalium_buffer_set_tensor(ggml_backend_buffer_t buffer
         intermidiate_type = tt::tt_metal::DataType::UINT32;
         tilize = false; // Integer tensors are indices - operations will want them untiled
     }
+    else if (ggtype == GGML_TYPE_I64) {
+        // llama.cpp passes SET_ROWS/GET_ROWS row indices (e.g. KV-cache slots) as I64. TT has no 64-bit
+        // integer type, so narrow to 32 bits; row indices always fit.
+        const size_t n = size / sizeof(int64_t);
+        const int64_t* src64 = (const int64_t*)data;
+        std::vector<int> narrowed(n);
+        for (size_t i = 0; i < n; i++) {
+            GGML_ASSERT(src64[i] >= 0 && src64[i] <= INT32_MAX && "Metalium: I64 index does not fit in 32 bits");
+            narrowed[i] = (int)src64[i];
+        }
+        storage = host_data_to_tt_host_buffer<int, uint32_t>(narrowed.data(), n);
+        intermidiate_type = tt::tt_metal::DataType::UINT32;
+        tilize = false;
+    }
     else if (ggml_is_quantized(ggtype)) {
         // Even though in theory transfering BFP16 to device uses much less bandwidth then FP32. GGML nativly have support
         // converting quantized types into FP32. Converting to BFP16 would be an extra step making everything slower
@@ -3065,6 +3078,18 @@ static void ggml_backend_metalium_buffer_get_tensor(ggml_backend_buffer_t buffer
 
     // TODO: Proper handling of data types
     GGML_ASSERT(dst_ggtype != GGML_TYPE_F64 && dst_ggtype != GGML_TYPE_I16 && dst_ggtype != GGML_TYPE_I8);
+    if(dst_ggtype == GGML_TYPE_I64) {
+        // I64 indices live on device as UINT32 (see set_tensor); widen on the way back.
+        GGML_ASSERT(t->dtype() == tt::tt_metal::DataType::UINT32);
+        const size_t n = ggml_nelements(tensor);
+        std::vector<int> narrowed(n);
+        copy_tt_tensor_to_host_pointer<uint32_t>(*t, narrowed.data(), GGML_TYPE_I32);
+        int64_t* dst64 = (int64_t*)data;
+        for (size_t i = 0; i < n; i++) {
+            dst64[i] = narrowed[i];
+        }
+        return;
+    }
     switch(t->dtype()) {
         case tt::tt_metal::DataType::BFLOAT16:
             copy_tt_tensor_to_host_pointer<bfloat16>(*t, (float*)data, dst_ggtype);

@@ -2889,9 +2889,19 @@ static struct {
     float scale = 0.f;
 } g_metalium_decode_mask;
 
+// Trimmed mask for the prefill SDPA path, likewise shared by all layers of a graph.
+static struct {
+    std::shared_ptr<tt::tt_metal::Tensor> tensor;
+    const ggml_tensor * node = nullptr;
+    uint64_t epoch = 0;
+    uint32_t sq = 0;
+} g_metalium_attn_mask;
+
 static void ggml_metalium_flash_attn_decode_release() {
     g_metalium_decode_mask.tensor.reset();
     g_metalium_decode_mask.node = nullptr;
+    g_metalium_attn_mask.tensor.reset();
+    g_metalium_attn_mask.node = nullptr;
 }
 
 static std::optional<tt::tt_metal::Tensor> ggml_metalium_flash_attn_decode(const ggml_tensor * dst, float scale) {
@@ -3049,8 +3059,13 @@ static void ggml_backend_metalium_flash_attn(ggml_backend_metalium_context * ctx
 
     const uint32_t Sq = qt.logical_shape()[2];
 
+    // The mask node is shared by every layer's attention: trim it once per graph.
+    auto & mask_slot = g_metalium_attn_mask;
     std::optional<ttnn::Tensor> mask_tensor;
-    if(mask) {
+    if(mask && mask_slot.tensor != nullptr && mask_slot.node == mask &&
+       mask_slot.epoch == ggml_metalium_graph_epoch() && mask_slot.sq == Sq) {
+        mask_tensor = *mask_slot.tensor;
+    } else if(mask) {
         auto mt = *realize_ggml_view(mask);
         // ggml pads the mask query-rows to GGML_KQ_MASK_PAD; the prefill op
         // requires mask Sq == Q Sq, so trim the padded rows.
@@ -3071,6 +3086,10 @@ static void ggml_backend_metalium_flash_attn(ggml_backend_metalium_context * ctx
             }
         }
         mask_tensor = mt;
+        mask_slot.tensor = std::make_shared<tt::tt_metal::Tensor>(mt);
+        mask_slot.node = mask;
+        mask_slot.epoch = ggml_metalium_graph_epoch();
+        mask_slot.sq = Sq;
     }
 
     // ggml always supplies an additive mask with causality baked in -> use the

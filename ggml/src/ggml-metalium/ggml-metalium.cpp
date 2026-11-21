@@ -97,6 +97,7 @@
 #include "wkv7.hpp"
 #include "slice_write_folded.hpp"
 #include "set_rows_tiled.hpp"
+#include "decode_matmul.hpp"
 
 extern void metalium_register_all_kernel();
 
@@ -1351,6 +1352,12 @@ static void ggml_backend_metalium_mul_mat(ggml_backend_metalium_context * ctx, s
         auto bp = realize_ggml_view(src1);
         auto &a = *ap;
         auto &b = *bp;
+
+        if(auto out = ttggml::try_decode_matmul(src0, a, b, std::nullopt, dst_meta->memory_config,
+                                                make_compute_kernel_config(a.device()))) {
+            ggml_metalium_store_tensor(dst_meta, std::move(*out));
+            return;
+        }
 
         ggml_metalium_store_tensor(dst_meta, ttnn::operations::matmul::matmul(
             b, a,
@@ -3163,6 +3170,9 @@ static void ggml_backend_metalium_buffer_set_tensor(ggml_backend_buffer_t buffer
     GGML_ASSERT(t.dtype() == final_type);
     GGML_ASSERT(ggml_tt_tensors_shape_equal(tensor, t));
     GGML_ASSERT(t.layout() == (tilize ? tt::tt_metal::Layout::TILE : tt::tt_metal::Layout::ROW_MAJOR));
+    // New contents: any decode copy of the old weight is stale.
+    meta->decode_weight.reset();
+    meta->decode_weight_failed = false;
     ggml_metalium_store_tensor(meta, std::move(t));
 }
 

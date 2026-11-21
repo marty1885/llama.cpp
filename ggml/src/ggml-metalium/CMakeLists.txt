@@ -14,6 +14,7 @@ ggml_add_backend_library(ggml-metalium
     slice_write_folded.cpp
     embedding.cpp
     set_rows_tiled.cpp
+    decode_matmul.cpp
 )
 
 target_include_directories(ggml-metalium PRIVATE

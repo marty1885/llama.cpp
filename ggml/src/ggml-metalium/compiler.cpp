@@ -1,6 +1,7 @@
 #include "compiler.hpp"
 #include "ggml-metalium-internal.hpp"
 #include "embedding.hpp"
+#include "decode_matmul.hpp"
 #include "ggml.h"
 
 #include <algorithm>
@@ -2171,6 +2172,13 @@ bool LinearLowering::apply(ggml_backend_metalium_context * ctx, const Site & sit
         bias = std::make_shared<tt::tt_metal::Tensor>(ttnn::typecast(*bias, b->dtype()));
     }
 
+    // Decode: DRAM-sharded matmul, then the bias as a broadcast add.
+    if (auto ds = ttggml::try_decode_matmul(site.weight, *a, *b, std::nullopt, meta->memory_config,
+                                            make_compute_kernel_config(b->device()))) {
+        ggml_metalium_store_tensor(meta, ttnn::add(*ds, *bias));
+        return true;
+    }
+
     auto out = ttnn::operations::matmul::linear(
         *b, *a,
         /* bias                   = */ *bias,
@@ -2836,6 +2844,9 @@ bool ActLowering::apply(ggml_backend_metalium_context * ctx, const Site & site) 
             *b, *a, *bias, /*transpose_a*/ false, /*transpose_b*/ true,
             meta->memory_config, std::nullopt, std::nullopt, /*activation*/ act,
             make_compute_kernel_config(b->device()));
+    } else if (auto ds = ttggml::try_decode_matmul(site.weight, *a, *b, act, meta->memory_config,
+                                                   make_compute_kernel_config(b->device()))) {
+        out = std::move(*ds);
     } else {
         out = ttnn::operations::matmul::matmul(
             *b, *a, /*transpose_a*/ false, /*transpose_b*/ true,

@@ -238,6 +238,8 @@ struct ggml_backend_metalium_debug_flags {
     bool print_trace_mem = false;           // DRAM attribution under tracing: pinned intermediates vs IO vs trace cmd buffers
     bool release_activations = false;       // Release intermediate device tensors after their last effective read
     bool print_reorder_mem = false;         // Print modeled DRAM pressure before/after graph reordering
+    bool op_timing = false;                 // Time every op (device sync after each; disables trace) and print a summary at exit
+    bool host_timing = false;               // Split each token's wall time into host enqueue / device / transfers (trace stays on)
 };
 
 static const ggml_backend_metalium_debug_flags g_debug_flags = []() {
@@ -261,9 +263,99 @@ static const ggml_backend_metalium_debug_flags g_debug_flags = []() {
         .disable_graph_compiler = parse_env("GGML_METALIUM_DISABLE_GRAPH_COMPILER"),
         .print_trace_mem = parse_env("GGML_METALIUM_TRACE_MEM"),
         .release_activations = parse_env("GGML_METALIUM_RELEASE_ACTIVATIONS"),
-        .print_reorder_mem = parse_env("GGML_METALIUM_REORDER_MEM")
+        .print_reorder_mem = parse_env("GGML_METALIUM_REORDER_MEM"),
+        .op_timing = parse_env("GGML_METALIUM_OP_TIMING"),
+        .host_timing = parse_env("GGML_METALIUM_HOST_TIMING")
     };
 }();
+
+// GGML_METALIUM_OP_TIMING: per-op wall time with a device sync after each op, so each entry is that
+// op's host dispatch plus device execution. Syncing serializes the queue, so totals are an upper
+// bound on what the op costs in a normal run; use them to rank, not as absolute numbers.
+struct ggml_metalium_op_timing {
+    struct entry { double ms = 0; uint64_t count = 0; };
+    std::map<std::string, entry> by_op;
+    std::map<std::string, entry> by_shape;
+    double graph_ms = 0;
+    uint64_t graphs = 0;
+
+    static std::string shape_key(const ggml_tensor* node, bool lowered) {
+        std::string key = fmt::format("{}{}", lowered ? "[fused] " : "", ggml_op_desc(node));
+        for(int i = 0; i < 2; i++) {
+            const ggml_tensor* s = node->src[i];
+            if(s == nullptr) {
+                break;
+            }
+            key += fmt::format(" {}:{}[{},{},{},{}]", i, ggml_type_name(s->type), s->ne[0], s->ne[1], s->ne[2], s->ne[3]);
+        }
+        return key;
+    }
+    void add(const ggml_tensor* node, bool lowered, double ms) {
+        auto& a = by_op[std::string(lowered ? "[fused] " : "") + ggml_op_desc(node)];
+        a.ms += ms; a.count++;
+        auto& b = by_shape[shape_key(node, lowered)];
+        b.ms += ms; b.count++;
+    }
+    void print() const {
+        if(graphs == 0) {
+            return;
+        }
+        auto dump = [&](const char* title, const std::map<std::string, entry>& m, size_t limit) {
+            std::vector<std::pair<std::string, entry>> v(m.begin(), m.end());
+            std::sort(v.begin(), v.end(), [](auto& x, auto& y) { return x.second.ms > y.second.ms; });
+            double total = 0;
+            for(auto& [k, e] : v) total += e.ms;
+            fmt::println(stderr, "\n== Metalium op timing: {} (total {:.1f} ms over {} graphs) ==", title, total, graphs);
+            fmt::println(stderr, "{:>9} {:>6} {:>9} {:>8}  {}", "ms", "%", "count", "ms/call", "op");
+            for(size_t i = 0; i < v.size() && i < limit; i++) {
+                auto& [k, e] = v[i];
+                fmt::println(stderr, "{:9.1f} {:5.1f}% {:9} {:8.3f}  {}", e.ms, 100.0 * e.ms / total, e.count, e.ms / e.count, k);
+            }
+        };
+        fmt::println(stderr, "\n== Metalium graphs: {} computed, {:.2f} ms average wall time ==", graphs, graph_ms / graphs);
+        dump("by op", by_op, 40);
+        dump("by op and shape", by_shape, 40);
+    }
+};
+static ggml_metalium_op_timing g_metalium_op_timing;
+
+// GGML_METALIUM_HOST_TIMING: where a decode step's wall time goes without serializing the ops.
+// graph_compute is the host enqueue (trace replay or eager dispatch); the device drain is a Finish
+// right after it, i.e. the device work the enqueue did not overlap.
+struct ggml_metalium_host_timing {
+    struct entry { double ms = 0; uint64_t count = 0; uint64_t bytes = 0; };
+    std::map<std::string, entry> buckets;
+    std::mutex m;
+    void add(const char* name, double ms, uint64_t bytes = 0) {
+        std::lock_guard<std::mutex> lk(m);
+        auto& e = buckets[name];
+        e.ms += ms; e.count++; e.bytes += bytes;
+    }
+    void print() {
+        if(buckets.empty()) {
+            return;
+        }
+        fmt::println(stderr, "\n== Metalium host timing ==");
+        fmt::println(stderr, "{:>10} {:>9} {:>9} {:>10}  {}", "ms", "count", "ms/call", "KiB/call", "what");
+        for(auto& [k, e] : buckets) {
+            fmt::println(stderr, "{:10.1f} {:9} {:9.3f} {:10.1f}  {}", e.ms, e.count, e.ms / e.count,
+                e.bytes / 1024.0 / e.count, k);
+        }
+    }
+};
+static ggml_metalium_host_timing g_metalium_host_timing;
+
+struct ggml_metalium_host_timer {
+    const char* name;
+    uint64_t bytes;
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    ~ggml_metalium_host_timer() {
+        if(g_debug_flags.host_timing) {
+            g_metalium_host_timing.add(name,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), bytes);
+        }
+    }
+};
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////
 // Backend internal state tracking because GGML API does not allow
@@ -569,6 +661,7 @@ static void copy_tt_tensor_to_host_pointer(const tt::tt_metal::Tensor& tensor, v
     if(tensor.layout() == ttnn::TILE_LAYOUT) {
         // Convert tile -> row-major on device, then copy to host. The host-side
         // Thanks TT for finally fixing this
+        ggml_metalium_host_timer t{"  get_tensor: untilize + read", 0};
         row_major_tensor = ttnn::untilize(tensor).cpu();
     }
     else {
@@ -2796,6 +2889,12 @@ static const char * ggml_backend_metalium_name(ggml_backend_t backend) {
 }
 
 static void ggml_backend_metalium_free(ggml_backend_t backend) {
+    if(g_debug_flags.op_timing) {
+        g_metalium_op_timing.print();
+    }
+    if(g_debug_flags.host_timing) {
+        g_metalium_host_timing.print();
+    }
     ggml_backend_metalium_context * ctx = (ggml_backend_metalium_context *)backend->context;
     // Release captured traces HERE (backend free runs while the program is alive), NOT at
     // atexit. Trace buffer deallocation calls GraphTracker::track_deallocate, which reads a
@@ -2926,6 +3025,7 @@ static void ggml_backend_metalium_buffer_set_tensor(ggml_backend_buffer_t buffer
                                                 const void *data, size_t offset,
                                                 size_t size)
 {
+    ggml_metalium_host_timer host_timer{"set_tensor", size};
     // Here's the general logic of set_tensor
     // 1. Make a flat buffer and copy the data into it
     //    - If the data is quantized, convert it to BFLOAT16
@@ -3072,6 +3172,7 @@ static void ggml_backend_metalium_buffer_get_tensor(ggml_backend_buffer_t buffer
                                                 size_t size)
 {
     GGML_UNUSED(buffer);
+    ggml_metalium_host_timer host_timer{"get_tensor", size};
     // Here's the general logic of get_tensor
     // 1. Get the TT tensor from the metadata
     // 2. If the TT tensor is quantized, cast it to BFLOAT16
@@ -3623,21 +3724,31 @@ struct metalium_trace_dispatch {
     //   pass 3+ replay. Every graph is eligible while tracing is on -- the test drives which graphs
     //   reach here; real-model n_tokens gating is a later rung.
     bool begin(ggml_backend_metalium_context* ctx, ggml_cgraph* cgraph) {
-        if(!g_metalium_trace_enabled) return false;
+        if(!g_metalium_trace_enabled || g_debug_flags.op_timing) return false;
         graph = cgraph;
         mesh  = ctx->device->get_mesh_device().get();
         runtime = ctx->runtime;
         // uid is OPTIONAL and some times not set. We use it if present, else fall back to a signature
         // of the graph's topology and node ops (slow).
-        uint64_t key = cgraph->uid != 0 ? cgraph->uid : metalium_trace_graph_signature(cgraph);
+        uint64_t key;
+        {
+            ggml_metalium_host_timer t{cgraph->uid != 0 ? "  trace: key (uid)" : "  trace: key (graph signature)", 0};
+            key = cgraph->uid != 0 ? cgraph->uid : metalium_trace_graph_signature(cgraph);
+        }
         state = &runtime->trace_exec_states[key];
         state->passes++;
 
         if(state->captured) {
             // Lazy init to reduce overhead setting up reply
             if(!state->replay_plan_built) build_replay_plan();
-            replay_inject();                    // inject freshly-fed inputs at their baked addresses
-            ttnn::operations::trace::execute_trace(mesh, state->tid, std::nullopt, /*blocking*/false);
+            {
+                ggml_metalium_host_timer t{"  trace: inject inputs", 0};
+                replay_inject();                    // inject freshly-fed inputs at their baked addresses
+            }
+            {
+                ggml_metalium_host_timer t{"  trace: execute_trace", 0};
+                ttnn::operations::trace::execute_trace(mesh, state->tid, std::nullopt, /*blocking*/false);
+            }
             replay_rebind();
             return true;
         }
@@ -3657,7 +3768,7 @@ struct metalium_trace_dispatch {
     //   execute_trace once here to populate this pass's outputs, matching a normal eager compute.
     void finish() {
         // Tracing off (begin() returned before binding graph): nothing to settle.
-        if(!g_metalium_trace_enabled) return;
+        if(!g_metalium_trace_enabled || g_debug_flags.op_timing) return;
         if(!capturing) {
             pin_inputs(/*may_populate*/false);
             return;
@@ -4201,6 +4312,28 @@ static void metalium_release_finalize_schedule(MetaliumReleaseScheduler & sched,
 static enum ggml_status ggml_backend_metalium_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     ggml_backend_metalium_context * ctx = (ggml_backend_metalium_context *)backend->context;
 
+    struct graph_timer {
+        ggml_backend_metalium_context * ctx;
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ~graph_timer() {
+            if(g_debug_flags.host_timing && !g_debug_flags.op_timing) {
+                const auto t1 = std::chrono::steady_clock::now();
+                g_metalium_host_timing.add("graph_compute (host enqueue)",
+                    std::chrono::duration<double, std::milli>(t1 - t0).count());
+                tt::tt_metal::distributed::Finish(ctx->device->get_mesh_device()->mesh_command_queue());
+                g_metalium_host_timing.add("device drain after graph",
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count());
+                return;
+            }
+            if(!g_debug_flags.op_timing) {
+                return;
+            }
+            tt::tt_metal::distributed::Finish(ctx->device->get_mesh_device()->mesh_command_queue());
+            g_metalium_op_timing.graph_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            g_metalium_op_timing.graphs++;
+        }
+    } graph_timer_guard{ctx};
+
     const bool release_activations = g_debug_flags.release_activations;
     MetaliumReleaseScheduler & release_sched = ctx->runtime->release_sched;
     if(release_activations && !release_sched.finalized) {
@@ -4249,8 +4382,11 @@ static enum ggml_status ggml_backend_metalium_graph_compute(ggml_backend_t backe
         }
 
         // std::cout << ggml_op_name(node->op) << " node " << node->name << " with address " << node->data << std::endl;
+        const auto op_t0 = std::chrono::steady_clock::now();
+        bool op_lowered = false;
         if (ctx->compiler != nullptr && ctx->compiler->tryLowerNode(ctx, node)) {
             // handled by the graph compiler
+            op_lowered = true;
         } else switch (node->op) {
             case GGML_OP_UNARY: {
                 ggml_unary_op unary_op = ggml_get_unary_op(node);
@@ -4406,6 +4542,11 @@ static enum ggml_status ggml_backend_metalium_graph_compute(ggml_backend_t backe
             default:
                 fprintf(stderr, "%s: unsupported op %s\n", __func__, ggml_op_desc(node));
                 GGML_ASSERT(false);
+        }
+        if(g_debug_flags.op_timing) {
+            tt::tt_metal::distributed::Finish(ctx->device->get_mesh_device()->mesh_command_queue());
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - op_t0).count();
+            g_metalium_op_timing.add(node, op_lowered, ms);
         }
         ggml_tensor_extra_metalium* meta = (ggml_tensor_extra_metalium*)node->extra;
         // std::cout << "Executed " << ggml_op_desc(node) << " with address " << node->data << " and shape " << meta->tensor->logical_shape() << ", GGML wants " << node->ne[0] << " " << node->ne[1] << " " << node->ne[2] << " " << node->ne[3] << std::endl;
@@ -4801,6 +4942,7 @@ static bool ggml_backend_metalium_device_supports_buft(ggml_backend_dev_t dev, g
 
 static void ggml_backend_metalium_synchronize(ggml_backend_t backend)
 {
+    ggml_metalium_host_timer host_timer{"synchronize", 0};
     ggml_backend_metalium_context * ctx = (ggml_backend_metalium_context *)backend->context;
     tt::tt_metal::distributed::Finish(ctx->device->get_mesh_device()->mesh_command_queue());
 }

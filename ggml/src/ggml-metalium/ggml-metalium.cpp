@@ -80,6 +80,7 @@
 #include <ttnn/cpp/ttnn/operations/data_movement/scatter/tosa_scatter.hpp>
 #include <ttnn/cpp/ttnn/operations/transformer/sdpa_decode/sdpa_decode.hpp>
 #include <ttnn/cpp/ttnn/operations/transformer/sdpa/sdpa.hpp>
+#include <ttnn/operations/experimental/transformer/nlp_create_qkv_heads/nlp_create_qkv_heads.hpp>
 #include <ttnn/cpp/ttnn/operations/data_movement/slice/slice.hpp>
 #include <ttnn/operations/experimental/slice_write/slice_write.hpp>
 
@@ -2800,6 +2801,81 @@ static bool ggml_backend_metalium_can_flash_attn(const struct ggml_tensor * dst)
     return true;
 }
 
+// K/V for attention without the generic permute. llama.cpp hands FLASH_ATTN_EXT its cache as
+// PERMUTE(VIEW(cache), 0, 2, 1, 3): the view reads cache rows [D * n_head_kv] as [D, n_head_kv, n_kv]
+// and the permute makes it [D, n_kv, n_head_kv]. Realized generically that is a reshape to
+// [1, n_kv, n_head_kv, D] (which tile-pads n_head_kv to 32) plus a permute: about 2.5 ms per layer at
+// 4096 tokens. The op ttnn uses to split a fused QKV projection into heads does the same relayout
+// directly on the tile rows: [1, 1, n_kv, n_head_kv * D] -> [1, n_head_kv, n_kv, D].
+static std::optional<tt::tt_metal::Tensor> ggml_metalium_realize_kv_heads(const ggml_tensor * t) {
+    static const bool enabled = []() {
+        const char * v = std::getenv("GGML_METALIUM_FAST_KV_HEADS");
+        return v == nullptr || std::string(v) != "0";
+    }();
+    if(!enabled || t == nullptr || t->op != GGML_OP_PERMUTE || t->ne[3] != 1) {
+        return std::nullopt;
+    }
+    const ggml_tensor * view = t->src[0];
+    if(view == nullptr || view->op != GGML_OP_VIEW || view->view_src == nullptr) {
+        return std::nullopt;
+    }
+    const ggml_tensor * cache = view->view_src;
+    const int64_t D = view->ne[0];
+    const int64_t H = view->ne[1];
+    const int64_t n_kv = view->ne[2];
+    const size_t es = ggml_type_size(cache->type);
+    // permute (0, 2, 1, 3) of [D, H, n_kv] is [D, n_kv, H]
+    if(t->ne[0] != D || t->ne[1] != n_kv || t->ne[2] != H || view->ne[3] != 1) {
+        return std::nullopt;
+    }
+    // the view covers whole cache rows (all heads), row-contiguous, starting at a row boundary
+    if(cache->view_src != nullptr || ggml_is_quantized(cache->type) || !ggml_is_contiguous(cache) ||
+       cache->ne[0] != D * H || cache->ne[2] != 1 || cache->ne[3] != 1 ||
+       view->nb[0] != es || view->nb[1] != (size_t)D * es || view->nb[2] != cache->nb[1] ||
+       view->view_offs % cache->nb[1] != 0) {
+        return std::nullopt;
+    }
+    const int64_t row0 = view->view_offs / cache->nb[1];
+    if(D % 32 != 0 || n_kv % 32 != 0 || row0 % 32 != 0 || row0 + n_kv > cache->ne[1] || H < 3) {
+        return std::nullopt;
+    }
+    auto * meta = (ggml_tensor_extra_metalium *)cache->extra;
+    if(meta == nullptr || meta->is_row_folded() || meta->tensor == nullptr ||
+       meta->tensor->storage_type() != tt::tt_metal::StorageType::DEVICE ||
+       meta->tensor->layout() != ttnn::TILE_LAYOUT) {
+        return std::nullopt;
+    }
+    try {
+        tt::tt_metal::Tensor rows = *meta->tensor;   // [1, 1, kv_size, H * D]
+        if(row0 != 0 || n_kv != cache->ne[1]) {
+            const std::array<uint32_t, 4> begin{0, 0, (uint32_t)row0, 0};
+            const std::array<uint32_t, 4> end{1, 1, (uint32_t)(row0 + n_kv), (uint32_t)(D * H)};
+            const std::array<uint32_t, 4> step{1, 1, 1, 1};
+            rows = ggml_metalium_narrow_single_dim_or_slice(rows, begin, end, step);
+        }
+        // Split all H heads by treating the row as fused [q | k | v] = [H-2 | 1 | 1] heads.
+        auto [a, b, c] = ttnn::experimental::nlp_create_qkv_heads(
+            rows, std::nullopt, (uint32_t)(H - 2), 1u, /*transpose_k_heads=*/false, ttnn::DRAM_MEMORY_CONFIG);
+        return ttnn::concat(std::vector<tt::tt_metal::Tensor>{a, b, c}, 1);
+    } catch(const std::exception & e) {
+        static bool warned = false;
+        if(!warned) {
+            warned = true;
+            std::string what = e.what();
+            std::replace(what.begin(), what.end(), '\n', ' ');
+            fmt::println(stderr, "metalium: fast K/V head split unavailable: {}", what.substr(0, 600));
+        }
+        return std::nullopt;
+    }
+}
+
+static tt::tt_metal::Tensor ggml_metalium_realize_attn_kv(const ggml_tensor * t) {
+    if(auto r = ggml_metalium_realize_kv_heads(t)) {
+        return std::move(*r);
+    }
+    return *realize_ggml_view(t);
+}
+
 // Decode attention (one query token): ttnn's flash-decode kernel splits the KV sequence across cores,
 // where the prefill SDPA runs one core per head over the whole cache. Q is taken from before its
 // permute, since the decode op wants [1, B, n_head, D], which is exactly that layout; its output
@@ -2852,8 +2928,8 @@ static std::optional<tt::tt_metal::Tensor> ggml_metalium_flash_attn_decode(const
 
     try {
         auto qt = *realize_ggml_view(q_src);   // [1, 1, n_head, D]
-        auto kt = *realize_ggml_view(k);       // [1, n_head_kv, n_kv, D]
-        auto vt = *realize_ggml_view(v);
+        auto kt = ggml_metalium_realize_attn_kv(k);   // [1, n_head_kv, n_kv, D]
+        auto vt = ggml_metalium_realize_attn_kv(v);
         auto * device = qt.device();
 
         auto & mslot = g_metalium_decode_mask;
@@ -2968,8 +3044,8 @@ static void ggml_backend_metalium_flash_attn(ggml_backend_metalium_context * ctx
     }
 
     auto qt = *realize_ggml_view(q);
-    auto kt = *realize_ggml_view(k);
-    auto vt = *realize_ggml_view(v);
+    auto kt = ggml_metalium_realize_attn_kv(k);
+    auto vt = ggml_metalium_realize_attn_kv(v);
 
     const uint32_t Sq = qt.logical_shape()[2];
 

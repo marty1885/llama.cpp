@@ -3053,6 +3053,20 @@ static void ggml_backend_metalium_buffer_set_tensor(ggml_backend_buffer_t buffer
         ggml_backend_metalium_set_tensor_folded(bufctx, tensor, meta, data, offset, size);
         return;
     }
+
+    // Partial write (e.g. llama_state_seq_set_data restoring a range of KV cells): read the whole
+    // tensor back, patch the range on the host and upload it again. Slow, but only used for state
+    // restore, never on the decode path.
+    if(tensor->view_src == NULL && (offset != 0 || size != ggml_nbytes(tensor))) {
+        GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
+        std::vector<uint8_t> full(ggml_nbytes(tensor), 0);
+        if(meta->tensor != nullptr) {
+            buffer->iface.get_tensor(buffer, tensor, full.data(), 0, full.size());
+        }
+        memcpy(full.data() + offset, data, size);
+        ggml_backend_metalium_buffer_set_tensor(buffer, tensor, full.data(), 0, full.size());
+        return;
+    }
     GGML_ASSERT(offset == 0);
 
     // Make sure we are not writing to a view tensor
@@ -3198,8 +3212,15 @@ static void ggml_backend_metalium_buffer_get_tensor(ggml_backend_buffer_t buffer
             return;
         }
     }
-    GGML_ASSERT(size == ggml_nbytes(tensor));
-    GGML_UNUSED(offset);
+    // Partial read (e.g. llama_state_seq_get_data saving a range of KV cells): read the whole tensor
+    // and copy the range out. Only used for state save, never on the decode path.
+    if(offset != 0 || size != ggml_nbytes(tensor)) {
+        GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
+        std::vector<uint8_t> full(ggml_nbytes(tensor));
+        ggml_backend_metalium_buffer_get_tensor(buffer, tensor, full.data(), 0, full.size());
+        memcpy(data, full.data() + offset, size);
+        return;
+    }
 
     // ggml_backend_metalium_buffer_context * ctx = (ggml_backend_metalium_buffer_context *)buffer->context;
 

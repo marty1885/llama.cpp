@@ -379,6 +379,12 @@ static bool g_metalium_trace_enabled = []() {
 
 static thread_local bool g_metalium_trace_capturing = false;
 
+// Incremented at the start of every graph_compute; tags per-graph caches.
+static uint64_t g_metalium_graph_epoch = 0;
+static uint64_t ggml_metalium_graph_epoch() {
+    return g_metalium_graph_epoch;
+}
+
 extern "C" {
 void ggml_backend_metalium_set_tracing(bool enable) {
     g_metalium_trace_enabled = enable;
@@ -2794,6 +2800,126 @@ static bool ggml_backend_metalium_can_flash_attn(const struct ggml_tensor * dst)
     return true;
 }
 
+// Decode attention (one query token): ttnn's flash-decode kernel splits the KV sequence across cores,
+// where the prefill SDPA runs one core per head over the whole cache. Q is taken from before its
+// permute, since the decode op wants [1, B, n_head, D], which is exactly that layout; its output
+// [1, B, n_head, Dv] is already ggml's FLASH_ATTN_EXT output layout, so no transposes either way.
+// The ggml mask row (the same for all layers) is broadcast over the heads once per graph.
+static struct {
+    std::shared_ptr<tt::tt_metal::Tensor> tensor;
+    const ggml_tensor * node = nullptr;
+    uint64_t epoch = 0;
+    uint32_t heads = 0;
+    float scale = 0.f;
+} g_metalium_decode_mask;
+
+static void ggml_metalium_flash_attn_decode_release() {
+    g_metalium_decode_mask.tensor.reset();
+    g_metalium_decode_mask.node = nullptr;
+}
+
+static std::optional<tt::tt_metal::Tensor> ggml_metalium_flash_attn_decode(const ggml_tensor * dst, float scale) {
+    // GGML_METALIUM_SDPA_DECODE=0 falls back to the prefill SDPA for single-token queries.
+    static const bool enabled = []() {
+        const char * v = std::getenv("GGML_METALIUM_SDPA_DECODE");
+        return v == nullptr || std::string(v) != "0";
+    }();
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * v = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    if(!enabled || q->ne[1] != 1 || q->ne[3] != 1 || k->ne[3] != 1) {
+        return std::nullopt;
+    }
+    // q is PERMUTE(q_cur, 0, 2, 1, 3) with q_cur ne [D, n_head, 1]
+    const ggml_tensor * q_src = q->src[0];
+    if(q->op != GGML_OP_PERMUTE || q_src == nullptr || q_src->ne[0] != q->ne[0] || q_src->ne[1] != q->ne[2] ||
+       q_src->ne[2] != 1 || q_src->ne[3] != 1) {
+        return std::nullopt;
+    }
+    const uint32_t n_head = (uint32_t)q->ne[2];
+    const uint32_t n_kv = (uint32_t)k->ne[1];
+    // K chunk: as long as divides n_kv and keeps the per-core K/V/QK buffers in L1
+    // (a chunk of (c / 32) x (D / 32) tiles; 32 tiles is what D = 128 with c = 256 needs).
+    const uint32_t d_tiles = (uint32_t)((std::max(k->ne[0], v->ne[0]) + 31) / 32);
+    uint32_t k_chunk = 0;
+    for(uint32_t c : {256u, 128u, 64u, 32u}) {
+        if(n_kv % c == 0 && (c / 32) * d_tiles <= 32) { k_chunk = c; break; }
+    }
+    if(k_chunk == 0) {
+        return std::nullopt;
+    }
+
+    try {
+        auto qt = *realize_ggml_view(q_src);   // [1, 1, n_head, D]
+        auto kt = *realize_ggml_view(k);       // [1, n_head_kv, n_kv, D]
+        auto vt = *realize_ggml_view(v);
+        auto * device = qt.device();
+
+        auto & mslot = g_metalium_decode_mask;
+        const uint64_t epoch = ggml_metalium_graph_epoch();
+        if(mask != nullptr && (mslot.tensor == nullptr || mslot.node != mask || mslot.epoch != epoch ||
+                               mslot.heads != n_head || mslot.scale != scale)) {
+            auto mt = *realize_ggml_view(mask);    // [1, 1, Sq_pad, n_kv]
+            const auto ms = mt.logical_shape();
+            auto rm = mt.layout() == ttnn::TILE_LAYOUT ? ttnn::untilize(mt) : mt;
+            if(ms[2] != 1) {
+                const ttsl::SmallVector<uint32_t> begins{0u, 0u, 0u, 0u};
+                const ttsl::SmallVector<uint32_t> ends{(uint32_t)ms[0], (uint32_t)ms[1], 1u, (uint32_t)ms[3]};
+                const ttsl::SmallVector<uint32_t> steps{1u, 1u, 1u, 1u};
+                rm = ttnn::slice(rm, begins, ends, steps);
+            }
+            rm = ttnn::repeat(rm, ttnn::Shape({1, 1, n_head, 1}));
+            auto tiled = ttnn::tilize_with_zero_padding(rm);
+            if(tiled.dtype() != tt::tt_metal::DataType::BFLOAT16) {
+                tiled = ttnn::typecast(tiled, tt::tt_metal::DataType::BFLOAT16);
+            }
+            // The decode kernel adds the mask before the softmax scale, which it folds into the
+            // exp: exp((QK + mask - max) * scale). ggml means exp(QK * scale + mask - max), so
+            // pre-divide. A 0 / -inf causal mask is unchanged; ALiBi-style finite masks need it.
+            tiled = ttnn::multiply(tiled, 1.0f / scale);
+            // The kernel runs an online softmax over k_chunk-wide blocks. A block whose mask is
+            // -inf everywhere (cells of an earlier, longer sequence, or another sequence's cells)
+            // gets max = -inf and exp(-inf - -inf) = NaN, which poisons the result. A large finite
+            // value keeps such a block's weight at exactly zero after the cross-block rescale.
+            tiled = ttnn::clamp(tiled, -1e9f, std::numeric_limits<float>::max());
+            mslot.tensor = std::make_shared<tt::tt_metal::Tensor>(std::move(tiled));
+            mslot.node = mask;
+            mslot.epoch = epoch;
+            mslot.heads = n_head;
+            mslot.scale = scale;
+        }
+
+        ttnn::operations::transformer::SDPAProgramConfig pc{
+            .compute_with_storage_grid_size = device->compute_with_storage_grid_size(),
+            .sub_core_grids = std::nullopt,
+            .q_chunk_size = 0,
+            .k_chunk_size = k_chunk,
+            .exp_approx_mode = false,
+        };
+        return ttnn::transformer::scaled_dot_product_attention_decode(
+            qt, kt, vt,
+            /*is_causal=*/false,
+            mask != nullptr ? std::optional<const tt::tt_metal::Tensor>(*mslot.tensor) : std::nullopt,
+            /*cur_pos=*/std::vector<uint32_t>(),
+            /*cur_pos_tensor=*/std::nullopt,
+            /*attention_sink=*/std::nullopt,
+            scale,
+            /*sliding_window_size=*/std::nullopt,
+            /*memory_config=*/std::nullopt,
+            pc);
+    } catch(const std::exception & e) {
+        static bool warned = false;
+        if(!warned) {
+            warned = true;
+            std::string what = e.what();
+            std::replace(what.begin(), what.end(), '\n', ' ');
+            fmt::println(stderr, "metalium: decode SDPA unavailable, using prefill SDPA: {}", what.substr(0, 600));
+        }
+        return std::nullopt;
+    }
+}
+
 static void ggml_backend_metalium_flash_attn(ggml_backend_metalium_context * ctx, struct ggml_tensor * dst)
 {
     GGML_METALIUM_OP_SANITY_CHECK(dst);
@@ -2836,6 +2962,11 @@ static void ggml_backend_metalium_flash_attn(ggml_backend_metalium_context * ctx
     // realize_ggml_view already hands back BFLOAT16 tensors (f32/f16 -> bf16),
     // which is exactly what SDPA accepts. GQA (n_head % n_head_kv == 0) is handled
     // natively by SDPA, so K/V are passed without manual head broadcasting.
+    if(auto res = ggml_metalium_flash_attn_decode(dst, scale)) {
+        ggml_metalium_store_tensor(dst_meta, std::move(*res));
+        return;
+    }
+
     auto qt = *realize_ggml_view(q);
     auto kt = *realize_ggml_view(k);
     auto vt = *realize_ggml_view(v);
@@ -2903,6 +3034,7 @@ static void ggml_backend_metalium_free(ggml_backend_t backend) {
         g_metalium_host_timing.print();
     }
     ggml_backend_metalium_context * ctx = (ggml_backend_metalium_context *)backend->context;
+    ggml_metalium_flash_attn_decode_release();
     // Release captured traces HERE (backend free runs while the program is alive), NOT at
     // atexit. Trace buffer deallocation calls GraphTracker::track_deallocate, which reads a
     // thread_local that is already destroyed during static teardown -> UAF segfault.
@@ -4342,6 +4474,7 @@ static void metalium_release_finalize_schedule(MetaliumReleaseScheduler & sched,
 
 static enum ggml_status ggml_backend_metalium_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     ggml_backend_metalium_context * ctx = (ggml_backend_metalium_context *)backend->context;
+    g_metalium_graph_epoch++;
 
     struct graph_timer {
         ggml_backend_metalium_context * ctx;

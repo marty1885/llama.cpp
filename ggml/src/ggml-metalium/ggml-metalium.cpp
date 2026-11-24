@@ -42,7 +42,13 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <tt-metalium/tt_metal.hpp>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <future>
 #include <mutex>
+#include <thread>
 #include <chrono>
 #include <map>
 #include <sstream>
@@ -5384,26 +5390,118 @@ static const ggml_backend_device_i ggml_backend_metalium_device_interface = {
 static std::vector<std::unique_ptr<ggml_backend_device>> g_backend_device_holder;
 static std::vector<std::unique_ptr<ggml_backend_metalium_device_context>> g_backend_device_context_holder;
 
-static std::vector<std::shared_ptr<ttnn::MeshDevice>> g_metalium_open_devices;
-static void ggml_metalium_close_all_devices() {
-    for (auto& dev : g_metalium_open_devices) {
-        if (dev) {
+// Opening a device takes UMD's per-chip CHIP_IN_USE lock, a pthread mutex that only the thread
+// holding it may unlock. tt-metal releases it when its MetalContext is destroyed, by default in an
+// atexit handler on whichever thread exits. Hosts like mesh-llm load the backend on a worker
+// thread and exit from another one, so the unlock failed with EPERM and aborted the process at
+// shutdown. tt-metal takes the lock the first time its MetalContext is used, so the whole backend
+// registration (the first tt-metal call) runs on one thread that lives until exit; at exit that
+// thread closes the devices and destroys the MetalContext. Other threads only submit work.
+class metalium_device_owner {
+public:
+    static metalium_device_owner & get() {
+        static metalium_device_owner * owner = new metalium_device_owner;  // outlives static teardown
+        return *owner;
+    }
+
+    // Runs fn on the owner thread and waits; exceptions are rethrown on the caller's thread.
+    void run(std::function<void()> fn) {
+        if (std::this_thread::get_id() == thread_.get_id()) {
+            fn();
+            return;
+        }
+        auto task = std::make_shared<std::packaged_task<void()>>(std::move(fn));
+        auto result = task->get_future();
+        post([task] { (*task)(); });
+        result.get();
+    }
+
+    std::shared_ptr<ttnn::MeshDevice> open(const std::function<std::shared_ptr<ttnn::MeshDevice>()> & fn) {
+        std::shared_ptr<ttnn::MeshDevice> device;
+        run([&] { device = fn(); });
+        std::lock_guard<std::mutex> lock(mutex_);
+        devices_.push_back(device);
+        return device;
+    }
+
+    // At exit: close every device on the owner thread and stop it.
+    void close_all() {
+        std::promise<void> done;
+        auto finished = done.get_future();
+        post([this, &done] {
+            std::vector<std::shared_ptr<ttnn::MeshDevice>> devices;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                devices.swap(devices_);
+            }
+            for (auto & dev : devices) {
+                try {
+                    ttnn::close_device(*dev);
+                } catch (const std::exception & e) {
+                    fmt::println(stderr, "metalium: closing the device failed: {}", e.what());
+                }
+            }
+            // tt-metal otherwise tears its context (and the chip lock) down in its own atexit
+            // handler, on whichever thread exits. Do it here, on the thread that took the lock.
             try {
-                ttnn::close_device(*dev);
+                tt::tt_metal::detail::ReleaseOwnership();
+            } catch (const std::exception & e) {
+                fmt::println(stderr, "metalium: releasing the device failed: {}", e.what());
             }
-            catch (...) {
-                // We are at process teardown; nothing useful to do with an exception here.
+            done.set_value();
+        });
+        finished.wait();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+        }
+        cv_.notify_one();
+        thread_.join();
+    }
+
+private:
+    metalium_device_owner() : thread_([this] { run(); }) {}
+
+    void post(std::function<void()> job) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            jobs_.push_back(std::move(job));
+        }
+        cv_.notify_one();
+    }
+
+    void run() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (true) {
+            cv_.wait(lock, [this] { return stop_ || !jobs_.empty(); });
+            if (jobs_.empty()) {
+                return;  // stop_
             }
+            auto job = std::move(jobs_.front());
+            jobs_.pop_front();
+            lock.unlock();
+            job();
+            lock.lock();
         }
     }
-    g_metalium_open_devices.clear();
+
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<std::function<void()>> jobs_;
+    std::vector<std::shared_ptr<ttnn::MeshDevice>> devices_;
+    bool stop_ = false;
+    std::thread thread_;
+};
+
+static void ggml_metalium_close_all_devices() {
+    metalium_device_owner::get().close_all();
 }
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_metalium_reg()
 {
     static ggml_backend_reg reg;
     static std::once_flag once;
-    std::call_once(once, [&]() {
+    std::call_once(once, [&]() { metalium_device_owner::get().run([&]() {
         // TTNN's tilize/untilize ops read the (trivial) tile spec out of ROW_MAJOR input tensors,
         // which spams a "extract tile information out of a ROW MAJOR layout" deprecation warning
         // (tt-metal #18536) on every tensor upload. The warning is internal to TTNN and harmless
@@ -5473,14 +5571,14 @@ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_metalium_reg()
         // allocates per-op (like ours) accumulates and OOMs. So when tracing is on, use 0; else keep
         // tt-metal's default. Read the runtime flag (a test may have flipped it on before open).
         const size_t trace_region_size = g_metalium_trace_enabled ? 0 : DEFAULT_TRACE_REGION_SIZE;
-        if(mesh_env == NULL) {
-            device = ttnn::open_mesh_device(device_id, DEFAULT_L1_SMALL_SIZE, trace_region_size);
-        }
-        else {
-            device = ttnn::distributed::open_mesh_device(mesh_shape, DEFAULT_L1_SMALL_SIZE, trace_region_size, 2, tt::tt_metal::DispatchCoreType::ETH);
-        }
-        g_metalium_open_devices.push_back(device);
-        std::atexit(ggml_metalium_close_all_devices); // track and kill on eexit
+        device = metalium_device_owner::get().open([&]() {
+            if(mesh_env == NULL) {
+                return ttnn::open_mesh_device(device_id, DEFAULT_L1_SMALL_SIZE, trace_region_size);
+            }
+            return ttnn::distributed::open_mesh_device(mesh_shape, DEFAULT_L1_SMALL_SIZE, trace_region_size, 2, tt::tt_metal::DispatchCoreType::ETH);
+        });
+        // Registered after the open, so it runs before tt-metal's own static teardown.
+        std::atexit(ggml_metalium_close_all_devices);
         if(!g_debug_flags.disable_program_cache) {
             ttnn::enable_program_cache(*device);
         }
@@ -5535,6 +5633,6 @@ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_metalium_reg()
             /* .interface   = */ ggml_backend_metalium_reg_interface,
             /* .context     = */ ctx.get()
         };
-    });
+    }); });
     return &reg;
 }

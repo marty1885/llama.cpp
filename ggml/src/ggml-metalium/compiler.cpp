@@ -2163,7 +2163,6 @@ bool LinearLowering::apply(ggml_backend_metalium_context * ctx, const Site & sit
     GGML_METALIUM_OP_SANITY_CHECK(site.root);
     auto * meta = (ggml_tensor_extra_metalium *)site.root->extra;
 
-    auto a    = realize_ggml_view(site.weight); // matmul src0
     auto b    = realize_ggml_view(site.input);  // matmul src1
     auto bias = realize_ggml_view(site.bias);
 
@@ -2172,12 +2171,14 @@ bool LinearLowering::apply(ggml_backend_metalium_context * ctx, const Site & sit
         bias = std::make_shared<tt::tt_metal::Tensor>(ttnn::typecast(*bias, b->dtype()));
     }
 
-    // Decode: DRAM-sharded matmul, then the bias as a broadcast add.
-    if (auto ds = ttggml::try_decode_matmul(site.weight, *a, *b, std::nullopt, meta->memory_config,
-                                            make_compute_kernel_config(b->device()))) {
+    // DRAM-sharded weight: the matmul, then the bias as a broadcast add.
+    if (auto ds = ttggml::try_sharded_matmul(site.weight, *b, std::nullopt, meta->memory_config,
+                                             make_compute_kernel_config(b->device()))) {
         ggml_metalium_store_tensor(meta, ttnn::add(*ds, *bias));
         return true;
     }
+
+    auto a    = realize_ggml_view(site.weight); // matmul src0
 
     auto out = ttnn::operations::matmul::linear(
         *b, *a,
@@ -2830,12 +2831,12 @@ bool ActLowering::apply(ggml_backend_metalium_context * ctx, const Site & site) 
     auto * meta = (ggml_tensor_extra_metalium *)site.root->extra;
 
     // Same operand mapping as the backend's MUL_MAT lowering: (b=input, a=weight, transpose_b=true).
-    auto a = realize_ggml_view(site.weight);
     auto b = realize_ggml_view(site.input);
     ttnn::Activation act{ site.act };
 
     tt::tt_metal::Tensor out;
     if (site.is_linear) {
+        auto a = realize_ggml_view(site.weight);
         auto bias = realize_ggml_view(site.bias);
         if (bias->dtype() != b->dtype()) {
             bias = std::make_shared<tt::tt_metal::Tensor>(ttnn::typecast(*bias, b->dtype()));
@@ -2844,10 +2845,11 @@ bool ActLowering::apply(ggml_backend_metalium_context * ctx, const Site & site) 
             *b, *a, *bias, /*transpose_a*/ false, /*transpose_b*/ true,
             meta->memory_config, std::nullopt, std::nullopt, /*activation*/ act,
             make_compute_kernel_config(b->device()));
-    } else if (auto ds = ttggml::try_decode_matmul(site.weight, *a, *b, act, meta->memory_config,
-                                                   make_compute_kernel_config(b->device()))) {
+    } else if (auto ds = ttggml::try_sharded_matmul(site.weight, *b, act, meta->memory_config,
+                                                    make_compute_kernel_config(b->device()))) {
         out = std::move(*ds);
     } else {
+        auto a = realize_ggml_view(site.weight);
         out = ttnn::operations::matmul::matmul(
             *b, *a, /*transpose_a*/ false, /*transpose_b*/ true,
             meta->memory_config, std::nullopt, std::nullopt, /*activation*/ act,

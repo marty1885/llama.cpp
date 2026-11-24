@@ -1051,6 +1051,19 @@ static tt::tt_metal::Tensor ggml_metalium_narrow_single_dim_or_slice(
     return ttnn::slice(tensor, slice_begins, slice_ends, slice_step);
 }
 
+// A weight stored only DRAM-sharded (decode_matmul.hpp) that some consumer needs in the plain
+// [N, K] layout: rebuild that once and keep both from then on.
+static void ggml_metalium_restore_weight(const ggml_tensor* tensor)
+{
+    auto* meta = (ggml_tensor_extra_metalium*)tensor->extra;
+    if(meta == nullptr || meta->tensor != nullptr || meta->sharded_weight == nullptr) {
+        return;
+    }
+    GGML_ASSERT(!g_metalium_trace_capturing && "Metalium: cannot rebuild an interleaved weight during trace capture");
+    fmt::println(stderr, "metalium: '{}' is used outside the sharded matmul; keeping an interleaved copy too", tensor->name);
+    meta->tensor = std::make_shared<tt::tt_metal::Tensor>(ttggml::restore_interleaved_weight(*meta->sharded_weight));
+}
+
 static std::shared_ptr<tt::tt_metal::Tensor> realize_ggml_view_impl(const ggml_tensor* tensor);
 static tt::tt_metal::Tensor ggml_metalium_row_unfold(const tt::tt_metal::Tensor& folded);
 std::shared_ptr<tt::tt_metal::Tensor> realize_ggml_view(const ggml_tensor* tensor)
@@ -1289,6 +1302,7 @@ static std::shared_ptr<tt::tt_metal::Tensor> realize_ggml_view_impl(const ggml_t
 
     ggml_tensor_extra_metalium* meta = (ggml_tensor_extra_metalium*)tensor->extra;
     GGML_ASSERT(meta != nullptr);
+    ggml_metalium_restore_weight(tensor);
     if(meta != nullptr && meta->tensor != nullptr) {
         return meta->tensor;
     }
@@ -1355,16 +1369,18 @@ static void ggml_backend_metalium_mul_mat(ggml_backend_metalium_context * ctx, s
         GGML_ASSERT(nb1 <= nb2);
         GGML_ASSERT(nb2 <= nb3);
 
-        auto ap = realize_ggml_view(src0);
         auto bp = realize_ggml_view(src1);
-        auto &a = *ap;
         auto &b = *bp;
 
-        if(auto out = ttggml::try_decode_matmul(src0, a, b, std::nullopt, dst_meta->memory_config,
-                                                make_compute_kernel_config(a.device()))) {
+        // Weights stored DRAM-sharded: realizing src0 would rebuild the interleaved copy.
+        if(auto out = ttggml::try_sharded_matmul(src0, b, std::nullopt, dst_meta->memory_config,
+                                                 make_compute_kernel_config(b.device()))) {
             ggml_metalium_store_tensor(dst_meta, std::move(*out));
             return;
         }
+
+        auto ap = realize_ggml_view(src0);
+        auto &a = *ap;
 
         ggml_metalium_store_tensor(dst_meta, ttnn::operations::matmul::matmul(
             b, a,
@@ -3287,7 +3303,7 @@ static void ggml_backend_metalium_buffer_set_tensor(ggml_backend_buffer_t buffer
     if(tensor->view_src == NULL && (offset != 0 || size != ggml_nbytes(tensor))) {
         GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
         std::vector<uint8_t> full(ggml_nbytes(tensor), 0);
-        if(meta->tensor != nullptr) {
+        if(meta->tensor != nullptr || meta->sharded_weight != nullptr) {
             buffer->iface.get_tensor(buffer, tensor, full.data(), 0, full.size());
         }
         memcpy(full.data() + offset, data, size);
@@ -3301,6 +3317,11 @@ static void ggml_backend_metalium_buffer_set_tensor(ggml_backend_buffer_t buffer
         || tensor->view_src != NULL) {
         // FIXME: Reenable this when got time
         // fprintf(stderr, "Warning: Metalium set_tensor() does not work with tensor views\n");
+        return;
+    }
+
+    // Model weights for matmuls go straight to their DRAM-sharded [K, N] layout.
+    if(ttggml::upload_sharded_weight(tensor, data, bufctx->device.get(), ggml2tt_type(ggtype, bufctx->device->arch()))) {
         return;
     }
 
@@ -3411,9 +3432,9 @@ static void ggml_backend_metalium_buffer_set_tensor(ggml_backend_buffer_t buffer
     GGML_ASSERT(t.dtype() == final_type);
     GGML_ASSERT(ggml_tt_tensors_shape_equal(tensor, t));
     GGML_ASSERT(t.layout() == (tilize ? tt::tt_metal::Layout::TILE : tt::tt_metal::Layout::ROW_MAJOR));
-    // New contents: any decode copy of the old weight is stale.
-    meta->decode_weight.reset();
-    meta->decode_weight_failed = false;
+    // New contents: any sharded copy of the old weight is stale.
+    meta->sharded_weight.reset();
+    meta->sharded_weight_failed = false;
     ggml_metalium_store_tensor(meta, std::move(t));
 }
 
@@ -3598,6 +3619,7 @@ ggml_backend_metalium_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
     ggml_tensor_extra_metalium * src_meta = (ggml_tensor_extra_metalium *)src->extra;
     ggml_tensor_extra_metalium * dst_meta = (ggml_tensor_extra_metalium *)dst->extra;
 
+    ggml_metalium_restore_weight(src);
     tt::tt_metal::Tensor& src_tensor = *src_meta->tensor;
 
     tt::tt_metal::Tensor ret = ttnn::identity(src_tensor);

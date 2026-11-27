@@ -1237,7 +1237,7 @@ bool NormAffineLowering::shape(const NormAffineLowering::Site & site) {
     if (nrm == nullptr || x == nullptr || weight == nullptr || bias == nullptr) {
         return false;
     }
-    if (x->ne[0] == 1) {
+    if (x->ne[0] == 1 || nrm->ne[0] > 4096) {  // wide rows use the composed norm (see can_norm)
         return false;
     }
     const int64_t n = nrm->ne[0];
@@ -1291,7 +1291,7 @@ bool TtprmNormAffineLowering::shape(const TtprmNormAffineLowering::Site & site) 
     if (nrm == nullptr || x == nullptr || weight == nullptr || bias == nullptr) {
         return false;
     }
-    if (nrm->op != GGML_OP_NORM || x->ne[0] == 1 || x->ne[0] != nrm->ne[0]) {
+    if (nrm->op != GGML_OP_NORM || x->ne[0] == 1 || x->ne[0] != nrm->ne[0] || nrm->ne[0] > 4096) {
         return false;
     }
     const int64_t n = nrm->ne[0];

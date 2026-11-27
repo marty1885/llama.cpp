@@ -2000,13 +2000,14 @@ static void ggml_backend_metalium_set_rows(ggml_backend_metalium_context * ctx, 
     }
 }
 
+// TTNN's fused norm keeps a whole row per core in L1; past this width it runs out of room, so
+// wider rows (Qwen3-14B's 5120, 70B-class 8192) are composed from reductions instead.
+static constexpr int64_t GGML_METALIUM_FUSED_NORM_MAX_WIDTH = 4096;
+
 static bool ggml_backend_metalium_can_norm(const struct ggml_tensor * dst, bool rms)
 {
+    GGML_UNUSED(dst);
     GGML_UNUSED(rms);
-    // no hard checks but this seems to work well enough, else we run out of SRAM
-    if(dst->ne[0] > 4096) {
-        return false;
-    }
     return true;
 }
 
@@ -2030,7 +2031,26 @@ static void ggml_backend_metalium_norm(ggml_backend_metalium_context * ctx, stru
     }
 
     tt::tt_metal::Tensor res;
-    if(rms) {
+    if(t->logical_shape()[-1] > GGML_METALIUM_FUSED_NORM_MAX_WIDTH) {
+        // Same maths from row reductions, which have no row-width limit:
+        //   rms:   x * rsqrt(mean(x^2) + eps)
+        //   layer: (x - mean(x)) * rsqrt(mean((x - mean(x))^2) + eps)
+        ttnn::WormholeComputeKernelConfig cfg{
+            .math_fidelity = tt::tt_metal::MathFidelity::HiFi4,
+            .math_approx_mode = false,
+            .fp32_dest_acc_en = true,
+            .packer_l1_acc = true
+        };
+        const float inv_n = 1.0f / (float)t->logical_shape()[-1];
+        tt::tt_metal::Tensor xc = *t;
+        if(!rms) {
+            auto mean = ttnn::multiply(ttnn::sum(*t, 3, /*keepdim=*/true, std::nullopt, cfg), inv_n);
+            xc = ttnn::subtract(*t, mean);
+        }
+        auto var = ttnn::multiply(ttnn::sum(ttnn::square(xc), 3, /*keepdim=*/true, std::nullopt, cfg), inv_n);
+        res = ttnn::multiply(xc, ttnn::rsqrt(ttnn::add(var, esp)));
+    }
+    else if(rms) {
         res = ttnn::rms_norm(*t, esp);
     }
     else {

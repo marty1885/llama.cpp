@@ -4454,6 +4454,53 @@ static bool metalium_reorder_split(ggml_backend_metalium_context * ctx, ggml_cgr
         }
     }
 
+    // Ops that write into a view (SET_ROWS / CPY into the KV cache, ...) mutate their base buffer
+    // without being a source of the ops that later read it (attention reads its own view of the
+    // cache). Keep every access to such a base in its original order relative to its writes, or
+    // the reorder can run attention before the new token's K/V are stored.
+    {
+        struct base_state {
+            int last_write = -1;
+            std::vector<int> reads_since_write;
+        };
+        std::unordered_map<ggml_tensor *, base_state> bases;
+        auto writes_into_view = [](const ggml_tensor * t) {
+            return t->view_src != nullptr && t->op != GGML_OP_NONE && t->op != GGML_OP_VIEW &&
+                t->op != GGML_OP_RESHAPE && t->op != GGML_OP_TRANSPOSE && t->op != GGML_OP_PERMUTE;
+        };
+        // Bases some op in this graph writes into; only their accesses need ordering.
+        std::unordered_set<ggml_tensor *> written;
+        for(ggml_tensor * node : nodes) {
+            if(writes_into_view(node)) {
+                written.insert(metalium_release_resolve_view(node));
+            }
+        }
+        for(int i = 0; i < (int)nodes.size() && !written.empty(); i++) {
+            ggml_tensor * node = nodes[i];
+            for(int j = 0; j < GGML_MAX_SRC; j++) {
+                if(node->src[j] == nullptr) {
+                    continue;
+                }
+                ggml_tensor * base = metalium_release_resolve_view(node->src[j]);
+                if(!written.contains(base)) {
+                    continue;
+                }
+                base_state & st = bases[base];
+                metalium_reorder_add_edge(plan, st.last_write, i, edges);
+                st.reads_since_write.push_back(i);
+            }
+            if(writes_into_view(node)) {
+                base_state & st = bases[metalium_release_resolve_view(node)];
+                metalium_reorder_add_edge(plan, st.last_write, i, edges);
+                for(int r : st.reads_since_write) {
+                    metalium_reorder_add_edge(plan, r, i, edges);
+                }
+                st.reads_since_write.clear();
+                st.last_write = i;
+            }
+        }
+    }
+
     auto global_use_count = [&](const ggml_tensor * t) -> int32_t {
         size_t pos = ggml_hash_find(&cgraph->visited_hash_set, t);
         if(pos == GGML_HASHSET_FULL || !ggml_bitset_get(cgraph->visited_hash_set.used, pos)) {

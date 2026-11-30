@@ -3768,6 +3768,7 @@ struct MetaliumReleaseScheduler {
 struct metalium_trace_exec_state {
     uint64_t passes = 0;                        ///< Number of times this signature has been seen.
     bool captured = false;                      ///< Whether the trace has been captured (=> replay).
+    int8_t traceable = -1;                      ///< -1 unknown, 0 too large to trace, 1 traced.
     ttnn::MeshTraceId tid = ttnn::MeshTraceId{0}; ///< Handle to the captured trace on the device.
     // Captured per-node device tensors, by node index.
     // @note The backend allocates a fresh node->extra every pass, so replay must re-bind these;
@@ -3905,12 +3906,32 @@ uint64_t metalium_graph_key(const ggml_cgraph* g) {
 }
 
 /// TTNN capture/replay for a single graph_compute call
+// Whether every computed tensor of the graph stays under GGML_METALIUM_TRACE_MAX_NODE_MB
+// (default 16; 0 traces every graph).
+static bool metalium_trace_graph_is_small(const ggml_cgraph * cgraph) {
+    static const size_t limit = [] {
+        const char * v = std::getenv("GGML_METALIUM_TRACE_MAX_NODE_MB");
+        return (size_t)(v != nullptr && *v != '\0' ? std::strtoull(v, nullptr, 10) : 16) << 20;
+    }();
+    if(limit == 0) {
+        return true;
+    }
+    for(int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if(!is_view(node) && ggml_nbytes(node) > limit) {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct metalium_trace_dispatch {
     ggml_cgraph* graph = nullptr;
     ttnn::MeshDevice* mesh = nullptr;
     MetaliumBackendRuntime * runtime = nullptr;
     metalium_trace_exec_state* state = nullptr;
     bool capturing = false;
+    bool skipped = false;                       ///< Graph not traced (too large); runs eagerly.
 
     // Re-attach the captured per-node device tensors onto this pass's nodes, by node index.
     // @note ggml hands every node a fresh null-bound extra each pass and only the node loop binds
@@ -4042,6 +4063,18 @@ struct metalium_trace_dispatch {
             key = cgraph->uid != 0 ? cgraph->uid : metalium_trace_graph_signature(cgraph);
         }
         state = &runtime->trace_exec_states[key];
+        // Trace only graphs whose activations are small. A trace keeps the buffers of the pass it
+        // recorded on the device for as long as it lives, and one is kept per graph shape: for a
+        // prompt graph of a large model those run to hundreds of MB, and on a nearly full card the
+        // capture then hangs. Prompt graphs are dominated by compute, so they gain little from a
+        // trace anyway; decode graphs, where host overhead matters, stay traced.
+        if(state->traceable < 0) {
+            state->traceable = metalium_trace_graph_is_small(cgraph) ? 1 : 0;
+        }
+        if(state->traceable == 0) {
+            skipped = true;
+            return false;
+        }
         state->passes++;
 
         if(state->captured) {
@@ -4073,8 +4106,8 @@ struct metalium_trace_dispatch {
     // @note Capture only RECORDS the command stream -- it does not run on device -- so we
     //   execute_trace once here to populate this pass's outputs, matching a normal eager compute.
     void finish() {
-        // Tracing off (begin() returned before binding graph): nothing to settle.
-        if(!g_metalium_trace_enabled || g_debug_flags.op_timing) return;
+        // Tracing off (begin() returned before binding graph), or this graph is not traced.
+        if(!g_metalium_trace_enabled || g_debug_flags.op_timing || skipped) return;
         if(!capturing) {
             pin_inputs(/*may_populate*/false);
             return;

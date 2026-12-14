@@ -18,6 +18,8 @@ class MetaliumGraphCompiler;
 struct MetaliumBackendRuntime;
 
 // Per ggml-tensor device state, hung off ggml_tensor::extra.
+namespace ttggml { struct ShardedWeight; }
+
 struct ggml_tensor_extra_metalium {
     std::shared_ptr<tt::tt_metal::Tensor> tensor;
 
@@ -27,6 +29,11 @@ struct ggml_tensor_extra_metalium {
     std::shared_ptr<tt::tt_metal::Tensor> row_folded;
 
     std::optional<tt::tt_metal::MemoryConfig> memory_config;
+
+    // Matmul weight stored DRAM width-sharded as [K, N] (see decode_matmul.hpp). When set,
+    // `tensor` is null until a consumer needs the interleaved layout.
+    std::shared_ptr<ttggml::ShardedWeight> sharded_weight;
+    bool sharded_weight_failed = false;
 
     bool is_row_folded() const { return row_folded != nullptr; }
 };

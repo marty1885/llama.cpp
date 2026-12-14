@@ -1,6 +1,7 @@
 #include "compiler.hpp"
 #include "ggml-metalium-internal.hpp"
 #include "embedding.hpp"
+#include "decode_matmul.hpp"
 #include "ggml.h"
 
 #include <algorithm>
@@ -113,6 +114,15 @@ public:
         }
         // Views of the weight (alias/offset) are a later concern.
         if (a->view_src != nullptr) {
+            return false;
+        }
+        // The fold kernel only handles a single 2D [vocab, embed] table with tile-aligned dims,
+        // gathered by a flat index vector. Anything else (batched sources, odd sizes) must not be
+        // claimed here, or EmbeddingFold's validator aborts; let it fall back instead.
+        if (a->ne[2] != 1 || a->ne[3] != 1 || a->ne[0] % 32 != 0 || a->ne[1] % 32 != 0) {
+            return false;
+        }
+        if (b->ne[1] != 1 || b->ne[2] != 1 || b->ne[3] != 1) {
             return false;
         }
         return true;
@@ -1227,7 +1237,7 @@ bool NormAffineLowering::shape(const NormAffineLowering::Site & site) {
     if (nrm == nullptr || x == nullptr || weight == nullptr || bias == nullptr) {
         return false;
     }
-    if (x->ne[0] == 1) {
+    if (x->ne[0] == 1 || nrm->ne[0] > 4096) {  // wide rows use the composed norm (see can_norm)
         return false;
     }
     const int64_t n = nrm->ne[0];
@@ -1281,7 +1291,7 @@ bool TtprmNormAffineLowering::shape(const TtprmNormAffineLowering::Site & site) 
     if (nrm == nullptr || x == nullptr || weight == nullptr || bias == nullptr) {
         return false;
     }
-    if (nrm->op != GGML_OP_NORM || x->ne[0] == 1 || x->ne[0] != nrm->ne[0]) {
+    if (nrm->op != GGML_OP_NORM || x->ne[0] == 1 || x->ne[0] != nrm->ne[0] || nrm->ne[0] > 4096) {
         return false;
     }
     const int64_t n = nrm->ne[0];
@@ -2153,7 +2163,6 @@ bool LinearLowering::apply(ggml_backend_metalium_context * ctx, const Site & sit
     GGML_METALIUM_OP_SANITY_CHECK(site.root);
     auto * meta = (ggml_tensor_extra_metalium *)site.root->extra;
 
-    auto a    = realize_ggml_view(site.weight); // matmul src0
     auto b    = realize_ggml_view(site.input);  // matmul src1
     auto bias = realize_ggml_view(site.bias);
 
@@ -2161,6 +2170,15 @@ bool LinearLowering::apply(ggml_backend_metalium_context * ctx, const Site & sit
     if (bias->dtype() != b->dtype()) {
         bias = std::make_shared<tt::tt_metal::Tensor>(ttnn::typecast(*bias, b->dtype()));
     }
+
+    // DRAM-sharded weight: the matmul, then the bias as a broadcast add.
+    if (auto ds = ttggml::try_sharded_matmul(site.weight, *b, std::nullopt, meta->memory_config,
+                                             make_compute_kernel_config(b->device()))) {
+        ggml_metalium_store_tensor(meta, ttnn::add(*ds, *bias));
+        return true;
+    }
+
+    auto a    = realize_ggml_view(site.weight); // matmul src0
 
     auto out = ttnn::operations::matmul::linear(
         *b, *a,
@@ -2813,12 +2831,12 @@ bool ActLowering::apply(ggml_backend_metalium_context * ctx, const Site & site) 
     auto * meta = (ggml_tensor_extra_metalium *)site.root->extra;
 
     // Same operand mapping as the backend's MUL_MAT lowering: (b=input, a=weight, transpose_b=true).
-    auto a = realize_ggml_view(site.weight);
     auto b = realize_ggml_view(site.input);
     ttnn::Activation act{ site.act };
 
     tt::tt_metal::Tensor out;
     if (site.is_linear) {
+        auto a = realize_ggml_view(site.weight);
         auto bias = realize_ggml_view(site.bias);
         if (bias->dtype() != b->dtype()) {
             bias = std::make_shared<tt::tt_metal::Tensor>(ttnn::typecast(*bias, b->dtype()));
@@ -2827,7 +2845,11 @@ bool ActLowering::apply(ggml_backend_metalium_context * ctx, const Site & site) 
             *b, *a, *bias, /*transpose_a*/ false, /*transpose_b*/ true,
             meta->memory_config, std::nullopt, std::nullopt, /*activation*/ act,
             make_compute_kernel_config(b->device()));
+    } else if (auto ds = ttggml::try_sharded_matmul(site.weight, *b, act, meta->memory_config,
+                                                    make_compute_kernel_config(b->device()))) {
+        out = std::move(*ds);
     } else {
+        auto a = realize_ggml_view(site.weight);
         out = ttnn::operations::matmul::matmul(
             *b, *a, /*transpose_a*/ false, /*transpose_b*/ true,
             meta->memory_config, std::nullopt, std::nullopt, /*activation*/ act,

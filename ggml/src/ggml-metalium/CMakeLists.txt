@@ -13,6 +13,8 @@ ggml_add_backend_library(ggml-metalium
     wkv7.cpp
     slice_write_folded.cpp
     embedding.cpp
+    set_rows_tiled.cpp
+    decode_matmul.cpp
 )
 
 target_include_directories(ggml-metalium PRIVATE
@@ -56,6 +58,7 @@ target_link_libraries(ggml-metalium PRIVATE
     $ENV{TT_METAL_HOME}/build/ttnn/_ttnncpp.so
 
     ggml-base
+    ggml-cpu
 )
 
 if(GGML_METALIUM_EMBED_KERNELS)
@@ -81,6 +84,7 @@ if(GGML_METALIUM_EMBED_KERNELS)
             embedding_fold_writer
             embedding_gather_reader
             embedding_gather_writer
+            set_rows_tiled_dm
     )
     include(cmake/add_kernel.cmake)
     foreach(kernel IN ITEMS ${GGML_METALIUM_EMBED_KERNELS})

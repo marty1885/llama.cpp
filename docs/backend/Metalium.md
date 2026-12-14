@@ -94,6 +94,9 @@ The following hardware are tested.
 |:-----------------------------:|:-------:|
 | Wormhole N300                 | Tested  |
 | Wormhole QuietBox             | Tested  |
+| Blackhole p150a               | Enabled, untested |
+
+Blackhole shares Wormhole's tile formats and type mapping. Kernels size their core grid and DRAM layout from the device at runtime. Before trusting output on Blackhole, run `test-backend-ops -b METALIUM0` and `test-metalium`.
 
 ## Data Type Supports
 

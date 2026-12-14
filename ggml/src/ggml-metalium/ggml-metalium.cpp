@@ -1,4 +1,4 @@
-#include "build_Release/include/tt-metalium/experimental/tensor/tensor_types.hpp"
+#include "tt-metalium/experimental/tensor/tensor_types.hpp"
 #include "fmt/base.h"
 #include "ggml-backend-impl.h"
 #include "ggml-backend.h"
@@ -42,7 +42,13 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <tt-metalium/tt_metal.hpp>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <future>
 #include <mutex>
+#include <thread>
 #include <chrono>
 #include <map>
 #include <sstream>
@@ -80,6 +86,7 @@
 #include <ttnn/cpp/ttnn/operations/data_movement/scatter/tosa_scatter.hpp>
 #include <ttnn/cpp/ttnn/operations/transformer/sdpa_decode/sdpa_decode.hpp>
 #include <ttnn/cpp/ttnn/operations/transformer/sdpa/sdpa.hpp>
+#include <ttnn/operations/experimental/transformer/nlp_create_qkv_heads/nlp_create_qkv_heads.hpp>
 #include <ttnn/cpp/ttnn/operations/data_movement/slice/slice.hpp>
 #include <ttnn/operations/experimental/slice_write/slice_write.hpp>
 
@@ -96,6 +103,8 @@
 #include "soft_max.hpp"
 #include "wkv7.hpp"
 #include "slice_write_folded.hpp"
+#include "set_rows_tiled.hpp"
+#include "decode_matmul.hpp"
 
 extern void metalium_register_all_kernel();
 
@@ -185,12 +194,34 @@ static void dump_ggml_tensor_meta(const ggml_tensor* ggtensor)
     }
 }
 
+// Math fidelity for TTNN compute (matmul etc.). HiFi4 is exact-as-possible but takes 4 passes per
+// multiply; HiFi2/LoFi are what Tenstorrent's own models use for BFLOAT8_B/BFLOAT4_B weights.
+// Override with GGML_METALIUM_MATH_FIDELITY=lofi|hifi2|hifi3|hifi4 (default hifi4, unchanged).
+static tt::tt_metal::MathFidelity ggml_metalium_math_fidelity() {
+    static const tt::tt_metal::MathFidelity fidelity = []() {
+        const char* v = std::getenv("GGML_METALIUM_MATH_FIDELITY");
+        if (v == nullptr) {
+            return tt::tt_metal::MathFidelity::HiFi4;
+        }
+        std::string s(v);
+        std::transform(s.begin(), s.end(), s.begin(), ::tolower);
+        if (s == "lofi")  return tt::tt_metal::MathFidelity::LoFi;
+        if (s == "hifi2") return tt::tt_metal::MathFidelity::HiFi2;
+        if (s == "hifi3") return tt::tt_metal::MathFidelity::HiFi3;
+        if (s != "hifi4") {
+            fmt::println(stderr, "GGML_METALIUM_MATH_FIDELITY: unknown value '{}', using hifi4", v);
+        }
+        return tt::tt_metal::MathFidelity::HiFi4;
+    }();
+    return fidelity;
+}
+
 ttnn::DeviceComputeKernelConfig make_compute_kernel_config(ttnn::IDevice* device)
 {
     ttnn::DeviceComputeKernelConfig cfg;
     if (device->arch() == tt::ARCH::WORMHOLE_B0 || device->arch() == tt::ARCH::BLACKHOLE) {
         cfg = ttnn::WormholeComputeKernelConfig{
-            .math_fidelity = tt::tt_metal::MathFidelity::HiFi4,
+            .math_fidelity = ggml_metalium_math_fidelity(),
             .math_approx_mode = false,
             .fp32_dest_acc_en = false,
             .packer_l1_acc = false
@@ -215,6 +246,8 @@ struct ggml_backend_metalium_debug_flags {
     bool print_trace_mem = false;           // DRAM attribution under tracing: pinned intermediates vs IO vs trace cmd buffers
     bool release_activations = false;       // Release intermediate device tensors after their last effective read
     bool print_reorder_mem = false;         // Print modeled DRAM pressure before/after graph reordering
+    bool op_timing = false;                 // Time every op (device sync after each; disables trace) and print a summary at exit
+    bool host_timing = false;               // Split each token's wall time into host enqueue / device / transfers (trace stays on)
 };
 
 static const ggml_backend_metalium_debug_flags g_debug_flags = []() {
@@ -238,9 +271,99 @@ static const ggml_backend_metalium_debug_flags g_debug_flags = []() {
         .disable_graph_compiler = parse_env("GGML_METALIUM_DISABLE_GRAPH_COMPILER"),
         .print_trace_mem = parse_env("GGML_METALIUM_TRACE_MEM"),
         .release_activations = parse_env("GGML_METALIUM_RELEASE_ACTIVATIONS"),
-        .print_reorder_mem = parse_env("GGML_METALIUM_REORDER_MEM")
+        .print_reorder_mem = parse_env("GGML_METALIUM_REORDER_MEM"),
+        .op_timing = parse_env("GGML_METALIUM_OP_TIMING"),
+        .host_timing = parse_env("GGML_METALIUM_HOST_TIMING")
     };
 }();
+
+// GGML_METALIUM_OP_TIMING: per-op wall time with a device sync after each op, so each entry is that
+// op's host dispatch plus device execution. Syncing serializes the queue, so totals are an upper
+// bound on what the op costs in a normal run; use them to rank, not as absolute numbers.
+struct ggml_metalium_op_timing {
+    struct entry { double ms = 0; uint64_t count = 0; };
+    std::map<std::string, entry> by_op;
+    std::map<std::string, entry> by_shape;
+    double graph_ms = 0;
+    uint64_t graphs = 0;
+
+    static std::string shape_key(const ggml_tensor* node, bool lowered) {
+        std::string key = fmt::format("{}{}", lowered ? "[fused] " : "", ggml_op_desc(node));
+        for(int i = 0; i < 2; i++) {
+            const ggml_tensor* s = node->src[i];
+            if(s == nullptr) {
+                break;
+            }
+            key += fmt::format(" {}:{}[{},{},{},{}]", i, ggml_type_name(s->type), s->ne[0], s->ne[1], s->ne[2], s->ne[3]);
+        }
+        return key;
+    }
+    void add(const ggml_tensor* node, bool lowered, double ms) {
+        auto& a = by_op[std::string(lowered ? "[fused] " : "") + ggml_op_desc(node)];
+        a.ms += ms; a.count++;
+        auto& b = by_shape[shape_key(node, lowered)];
+        b.ms += ms; b.count++;
+    }
+    void print() const {
+        if(graphs == 0) {
+            return;
+        }
+        auto dump = [&](const char* title, const std::map<std::string, entry>& m, size_t limit) {
+            std::vector<std::pair<std::string, entry>> v(m.begin(), m.end());
+            std::sort(v.begin(), v.end(), [](auto& x, auto& y) { return x.second.ms > y.second.ms; });
+            double total = 0;
+            for(auto& [k, e] : v) total += e.ms;
+            fmt::println(stderr, "\n== Metalium op timing: {} (total {:.1f} ms over {} graphs) ==", title, total, graphs);
+            fmt::println(stderr, "{:>9} {:>6} {:>9} {:>8}  {}", "ms", "%", "count", "ms/call", "op");
+            for(size_t i = 0; i < v.size() && i < limit; i++) {
+                auto& [k, e] = v[i];
+                fmt::println(stderr, "{:9.1f} {:5.1f}% {:9} {:8.3f}  {}", e.ms, 100.0 * e.ms / total, e.count, e.ms / e.count, k);
+            }
+        };
+        fmt::println(stderr, "\n== Metalium graphs: {} computed, {:.2f} ms average wall time ==", graphs, graph_ms / graphs);
+        dump("by op", by_op, 40);
+        dump("by op and shape", by_shape, 40);
+    }
+};
+static ggml_metalium_op_timing g_metalium_op_timing;
+
+// GGML_METALIUM_HOST_TIMING: where a decode step's wall time goes without serializing the ops.
+// graph_compute is the host enqueue (trace replay or eager dispatch); the device drain is a Finish
+// right after it, i.e. the device work the enqueue did not overlap.
+struct ggml_metalium_host_timing {
+    struct entry { double ms = 0; uint64_t count = 0; uint64_t bytes = 0; };
+    std::map<std::string, entry> buckets;
+    std::mutex m;
+    void add(const char* name, double ms, uint64_t bytes = 0) {
+        std::lock_guard<std::mutex> lk(m);
+        auto& e = buckets[name];
+        e.ms += ms; e.count++; e.bytes += bytes;
+    }
+    void print() {
+        if(buckets.empty()) {
+            return;
+        }
+        fmt::println(stderr, "\n== Metalium host timing ==");
+        fmt::println(stderr, "{:>10} {:>9} {:>9} {:>10}  {}", "ms", "count", "ms/call", "KiB/call", "what");
+        for(auto& [k, e] : buckets) {
+            fmt::println(stderr, "{:10.1f} {:9} {:9.3f} {:10.1f}  {}", e.ms, e.count, e.ms / e.count,
+                e.bytes / 1024.0 / e.count, k);
+        }
+    }
+};
+static ggml_metalium_host_timing g_metalium_host_timing;
+
+struct ggml_metalium_host_timer {
+    const char* name;
+    uint64_t bytes;
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    ~ggml_metalium_host_timer() {
+        if(g_debug_flags.host_timing) {
+            g_metalium_host_timing.add(name,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), bytes);
+        }
+    }
+};
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////
 // Backend internal state tracking because GGML API does not allow
@@ -263,6 +386,12 @@ static bool g_metalium_trace_enabled = []() {
 
 static thread_local bool g_metalium_trace_capturing = false;
 
+// Incremented at the start of every graph_compute; tags per-graph caches.
+static uint64_t g_metalium_graph_epoch = 0;
+static uint64_t ggml_metalium_graph_epoch() {
+    return g_metalium_graph_epoch;
+}
+
 extern "C" {
 void ggml_backend_metalium_set_tracing(bool enable) {
     g_metalium_trace_enabled = enable;
@@ -282,8 +411,10 @@ static void metalium_backend_runtime_free(MetaliumBackendRuntime * runtime);
 ///////////////////////////////////////////////////////////////////////////////////////////////////////
 
 static tt::tt_metal::DataType ggml2tt_type_internal(ggml_type ggtype, tt::ARCH arch) {
-    // This table is consulted to map GGML types to TT types dueing tensor creation
-    if(arch == tt::ARCH::WORMHOLE_B0) {
+    // This table is consulted to map GGML types to TT types dueing tensor creation.
+    // Blackhole's Tensix FPU/packer support the same tile formats as Wormhole B0
+    // (BFLOAT16, BFLOAT8_B, BFLOAT4_B, UINT32), so both architectures share one table.
+    if(arch == tt::ARCH::WORMHOLE_B0 || arch == tt::ARCH::BLACKHOLE) {
         // NOTE: size is deduced from the entries below (NOT GGML_TYPE_COUNT) on purpose. If GGML
         // adds new types, they fall past the end of this table and the guard below maps them to
         // INVALID - the backend keeps working and simply rejects the unknown type instead of
@@ -316,7 +447,7 @@ static tt::tt_metal::DataType ggml2tt_type_internal(ggml_type ggtype, tt::ARCH a
             /*GGML_TYPE_I8         = */ tt::tt_metal::DataType::INVALID,
             /*GGML_TYPE_I16        = */ tt::tt_metal::DataType::INVALID,
             /*GGML_TYPE_I32        = */ tt::tt_metal::DataType::UINT32, // Yeah not ideal. but don't have support for tilizing int32 on device
-            /*GGML_TYPE_I64        = */ tt::tt_metal::DataType::INVALID,
+            /*GGML_TYPE_I64        = */ tt::tt_metal::DataType::UINT32, // indices (SET_ROWS/GET_ROWS); narrowed on upload
             /*GGML_TYPE_F64        = */ tt::tt_metal::DataType::INVALID,
             /*GGML_TYPE_IQ1_M      = */ tt::tt_metal::DataType::INVALID,
             /*GGML_TYPE_BF16       = */ tt::tt_metal::DataType::BFLOAT16,
@@ -544,6 +675,7 @@ static void copy_tt_tensor_to_host_pointer(const tt::tt_metal::Tensor& tensor, v
     if(tensor.layout() == ttnn::TILE_LAYOUT) {
         // Convert tile -> row-major on device, then copy to host. The host-side
         // Thanks TT for finally fixing this
+        ggml_metalium_host_timer t{"  get_tensor: untilize + read", 0};
         row_major_tensor = ttnn::untilize(tensor).cpu();
     }
     else {
@@ -925,6 +1057,19 @@ static tt::tt_metal::Tensor ggml_metalium_narrow_single_dim_or_slice(
     return ttnn::slice(tensor, slice_begins, slice_ends, slice_step);
 }
 
+// A weight stored only DRAM-sharded (decode_matmul.hpp) that some consumer needs in the plain
+// [N, K] layout: rebuild that once and keep both from then on.
+static void ggml_metalium_restore_weight(const ggml_tensor* tensor)
+{
+    auto* meta = (ggml_tensor_extra_metalium*)tensor->extra;
+    if(meta == nullptr || meta->tensor != nullptr || meta->sharded_weight == nullptr) {
+        return;
+    }
+    GGML_ASSERT(!g_metalium_trace_capturing && "Metalium: cannot rebuild an interleaved weight during trace capture");
+    fmt::println(stderr, "metalium: '{}' is used outside the sharded matmul; keeping an interleaved copy too", tensor->name);
+    meta->tensor = std::make_shared<tt::tt_metal::Tensor>(ttggml::restore_interleaved_weight(*meta->sharded_weight));
+}
+
 static std::shared_ptr<tt::tt_metal::Tensor> realize_ggml_view_impl(const ggml_tensor* tensor);
 static tt::tt_metal::Tensor ggml_metalium_row_unfold(const tt::tt_metal::Tensor& folded);
 std::shared_ptr<tt::tt_metal::Tensor> realize_ggml_view(const ggml_tensor* tensor)
@@ -1163,6 +1308,7 @@ static std::shared_ptr<tt::tt_metal::Tensor> realize_ggml_view_impl(const ggml_t
 
     ggml_tensor_extra_metalium* meta = (ggml_tensor_extra_metalium*)tensor->extra;
     GGML_ASSERT(meta != nullptr);
+    ggml_metalium_restore_weight(tensor);
     if(meta != nullptr && meta->tensor != nullptr) {
         return meta->tensor;
     }
@@ -1229,10 +1375,18 @@ static void ggml_backend_metalium_mul_mat(ggml_backend_metalium_context * ctx, s
         GGML_ASSERT(nb1 <= nb2);
         GGML_ASSERT(nb2 <= nb3);
 
-        auto ap = realize_ggml_view(src0);
         auto bp = realize_ggml_view(src1);
-        auto &a = *ap;
         auto &b = *bp;
+
+        // Weights stored DRAM-sharded: realizing src0 would rebuild the interleaved copy.
+        if(auto out = ttggml::try_sharded_matmul(src0, b, std::nullopt, dst_meta->memory_config,
+                                                 make_compute_kernel_config(b.device()))) {
+            ggml_metalium_store_tensor(dst_meta, std::move(*out));
+            return;
+        }
+
+        auto ap = realize_ggml_view(src0);
+        auto &a = *ap;
 
         ggml_metalium_store_tensor(dst_meta, ttnn::operations::matmul::matmul(
             b, a,
@@ -1765,6 +1919,49 @@ static bool ggml_backend_metalium_can_set_rows(const struct ggml_tensor * dst)
     return false;
 }
 
+// KV-cache style SET_ROWS: a flat batch of new rows written into a plain (non-view) 2-D TILE bf16
+// tensor. Done in place by a custom kernel that reads the indices on device, unlike
+// ttnn::tosa_scatter which round-trips the whole destination through the host (slow, and illegal
+// during trace capture).
+static bool ggml_metalium_try_set_rows_tiled(
+        const ggml_tensor* dst,
+        const std::shared_ptr<tt::tt_metal::Tensor>& src,
+        const std::shared_ptr<tt::tt_metal::Tensor>& real_dst,
+        ggml_tensor_extra_metalium* dst_meta,
+        ggml_tensor_extra_metalium* real_dst_meta)
+{
+    const ggml_tensor* g_src = dst->src[0];
+    const ggml_tensor* g_idx = dst->src[1];
+    const ggml_tensor* g_dst = dst->src[2];
+    if(g_dst->view_src != nullptr || real_dst_meta == nullptr || real_dst_meta->is_row_folded()) {
+        return false;
+    }
+    if(g_idx->ne[1] != 1 || g_idx->ne[2] != 1 || g_idx->ne[3] != 1 || g_src->ne[2] != 1 || g_src->ne[3] != 1 ||
+       g_dst->ne[2] != 1 || g_dst->ne[3] != 1) {
+        return false;
+    }
+    if(real_dst->storage_type() != tt::tt_metal::StorageType::DEVICE ||
+       real_dst->layout() != ttnn::TILE_LAYOUT || real_dst->dtype() != tt::tt_metal::DataType::BFLOAT16) {
+        return false;
+    }
+    const uint32_t n_tokens = (uint32_t)g_idx->ne[0];
+    auto idx = realize_ggml_view(g_idx);
+    tt::tt_metal::Tensor s = *src;
+    if(s.dtype() != tt::tt_metal::DataType::BFLOAT16) {
+        s = ttnn::typecast(s, tt::tt_metal::DataType::BFLOAT16);
+    }
+    if(s.layout() != ttnn::TILE_LAYOUT) {
+        s = ttnn::tilize_with_zero_padding(s);
+    }
+    if(!ttggml::set_rows_tiled_supported(s, *idx, *real_dst, n_tokens)) {
+        return false;
+    }
+    ttggml::set_rows_tiled(s, *idx, *real_dst, n_tokens);
+    ggml_metalium_store_tensor(dst_meta, real_dst);
+    ggml_metalium_store_tensor(real_dst_meta, real_dst);
+    return true;
+}
+
 static void ggml_backend_metalium_set_rows(ggml_backend_metalium_context * ctx, struct ggml_tensor * dst)
 {
     GGML_UNUSED(ctx);
@@ -1786,6 +1983,9 @@ static void ggml_backend_metalium_set_rows(ggml_backend_metalium_context * ctx, 
         ggml_metalium_store_tensor(dst_meta, src);
         ggml_metalium_store_tensor(real_dst_meta, src);
     }
+    else if(ggml_metalium_try_set_rows_tiled(dst, src, real_dst, dst_meta, real_dst_meta)) {
+        // written in place on device (KV-cache fast path)
+    }
     else {
         ggml_tensor_extra_metalium* idx_meta = (ggml_tensor_extra_metalium*)idxs->extra;
         GGML_ASSERT(idx_meta != nullptr);
@@ -1794,20 +1994,20 @@ static void ggml_backend_metalium_set_rows(ggml_backend_metalium_context * ctx, 
         auto idx2d = idx_meta->tensor->reshape(idx_meta->tensor->logical_shape().to_rank(2));
         auto real_dst3d = real_dst->reshape(real_dst->logical_shape().to_rank(3));
         ttnn::Tensor res = ttnn::tosa_scatter(real_dst3d, ttnn::tilize_with_zero_padding(idx2d), src3d, std::nullopt);
-        fmt::println("res: {}", res.logical_shape());
         res = res.reshape(res.logical_shape().to_rank(4));
         ggml_metalium_store_tensor(dst_meta, res);
         ggml_metalium_store_tensor(real_dst_meta, res);
     }
 }
 
+// TTNN's fused norm keeps a whole row per core in L1; past this width it runs out of room, so
+// wider rows (Qwen3-14B's 5120, 70B-class 8192) are composed from reductions instead.
+static constexpr int64_t GGML_METALIUM_FUSED_NORM_MAX_WIDTH = 4096;
+
 static bool ggml_backend_metalium_can_norm(const struct ggml_tensor * dst, bool rms)
 {
+    GGML_UNUSED(dst);
     GGML_UNUSED(rms);
-    // no hard checks but this seems to work well enough, else we run out of SRAM
-    if(dst->ne[0] > 4096) {
-        return false;
-    }
     return true;
 }
 
@@ -1831,7 +2031,26 @@ static void ggml_backend_metalium_norm(ggml_backend_metalium_context * ctx, stru
     }
 
     tt::tt_metal::Tensor res;
-    if(rms) {
+    if(t->logical_shape()[-1] > GGML_METALIUM_FUSED_NORM_MAX_WIDTH) {
+        // Same maths from row reductions, which have no row-width limit:
+        //   rms:   x * rsqrt(mean(x^2) + eps)
+        //   layer: (x - mean(x)) * rsqrt(mean((x - mean(x))^2) + eps)
+        ttnn::WormholeComputeKernelConfig cfg{
+            .math_fidelity = tt::tt_metal::MathFidelity::HiFi4,
+            .math_approx_mode = false,
+            .fp32_dest_acc_en = true,
+            .packer_l1_acc = true
+        };
+        const float inv_n = 1.0f / (float)t->logical_shape()[-1];
+        tt::tt_metal::Tensor xc = *t;
+        if(!rms) {
+            auto mean = ttnn::multiply(ttnn::sum(*t, 3, /*keepdim=*/true, std::nullopt, cfg), inv_n);
+            xc = ttnn::subtract(*t, mean);
+        }
+        auto var = ttnn::multiply(ttnn::sum(ttnn::square(xc), 3, /*keepdim=*/true, std::nullopt, cfg), inv_n);
+        res = ttnn::multiply(xc, ttnn::rsqrt(ttnn::add(var, esp)));
+    }
+    else if(rms) {
         res = ttnn::rms_norm(*t, esp);
     }
     else {
@@ -2533,10 +2752,14 @@ static bool ggml_backend_metalium_can_flash_attn(const struct ggml_tensor * dst)
         }
         return tensor;
     };
-    const ggml_tensor* q = follow_tensor_upstream(dst->src[0]);
-    const ggml_tensor* k = follow_tensor_upstream(dst->src[1]);
-    const ggml_tensor* v = follow_tensor_upstream(dst->src[2]);
-    const ggml_tensor* mask = follow_tensor_upstream(dst->src[3]);
+    // Check the op's actual inputs. In real models src0..2 are PERMUTEd views; the tensors upstream
+    // of the permute have the head and sequence dims swapped, so checking (or feeding) those mixes
+    // up n_head with n_tokens (it only looks right when they happen to be equal).
+    GGML_UNUSED(follow_tensor_upstream);
+    const ggml_tensor* q = dst->src[0];
+    const ggml_tensor* k = dst->src[1];
+    const ggml_tensor* v = dst->src[2];
+    const ggml_tensor* mask = dst->src[3];
 
     std::array<float, 3> params;
     memcpy(params.data(), dst->op_params, sizeof(float) * 3);
@@ -2590,15 +2813,17 @@ static bool ggml_backend_metalium_can_flash_attn(const struct ggml_tensor * dst)
     if(q->ne[0] % 32 != 0 || k->ne[0] % 32 != 0 || v->ne[0] % 32 != 0) {
         return false;
     }
+    // ttnn SDPA (non-MLA) requires one head dim for Q, K and V ("K and V hidden dim must match").
+    // Models with a different V head dim (e.g. DeepSeek-style K=192/V=128) fall back to the CPU.
+    if(k->ne[0] != q->ne[0] || v->ne[0] != q->ne[0]) {
+        return false;
+    }
     // EXPERIMENT (prefill SDPA): attention sinks (src[4]) are not forwarded; reject.
     if(dst->src[4]) {
         return false;
     }
-    // EXPERIMENT: trimming the padded mask requires a TILE-aligned Q seq length,
-    // otherwise the mask slice faults on device. Restrict to Sq % 32 == 0 for now.
-    if(q->ne[1] % 32 != 0) {
-        return false;
-    }
+    // A non-tile-aligned Q seq length (e.g. Sq=1 during decode) is handled in the dispatch by
+    // trimming the padded mask in ROW_MAJOR layout, where a partial-tile slice is safe.
     int64_t b = q->ne[1];
     // Either we don't need to broadcast or we broadcast for them
     if(mask && mask->ne[2] != 1 && !(mask->ne[3] == 1 || mask->ne[3] == b)) {
@@ -2618,6 +2843,211 @@ static bool ggml_backend_metalium_can_flash_attn(const struct ggml_tensor * dst)
     return true;
 }
 
+// K/V for attention without the generic permute. llama.cpp hands FLASH_ATTN_EXT its cache as
+// PERMUTE(VIEW(cache), 0, 2, 1, 3): the view reads cache rows [D * n_head_kv] as [D, n_head_kv, n_kv]
+// and the permute makes it [D, n_kv, n_head_kv]. Realized generically that is a reshape to
+// [1, n_kv, n_head_kv, D] (which tile-pads n_head_kv to 32) plus a permute: about 2.5 ms per layer at
+// 4096 tokens. The op ttnn uses to split a fused QKV projection into heads does the same relayout
+// directly on the tile rows: [1, 1, n_kv, n_head_kv * D] -> [1, n_head_kv, n_kv, D].
+static std::optional<tt::tt_metal::Tensor> ggml_metalium_realize_kv_heads(const ggml_tensor * t) {
+    static const bool enabled = []() {
+        const char * v = std::getenv("GGML_METALIUM_FAST_KV_HEADS");
+        return v == nullptr || std::string(v) != "0";
+    }();
+    if(!enabled || t == nullptr || t->op != GGML_OP_PERMUTE || t->ne[3] != 1) {
+        return std::nullopt;
+    }
+    const ggml_tensor * view = t->src[0];
+    if(view == nullptr || view->op != GGML_OP_VIEW || view->view_src == nullptr) {
+        return std::nullopt;
+    }
+    const ggml_tensor * cache = view->view_src;
+    const int64_t D = view->ne[0];
+    const int64_t H = view->ne[1];
+    const int64_t n_kv = view->ne[2];
+    const size_t es = ggml_type_size(cache->type);
+    // permute (0, 2, 1, 3) of [D, H, n_kv] is [D, n_kv, H]
+    if(t->ne[0] != D || t->ne[1] != n_kv || t->ne[2] != H || view->ne[3] != 1) {
+        return std::nullopt;
+    }
+    // the view covers whole cache rows (all heads), row-contiguous, starting at a row boundary
+    if(cache->view_src != nullptr || ggml_is_quantized(cache->type) || !ggml_is_contiguous(cache) ||
+       cache->ne[0] != D * H || cache->ne[2] != 1 || cache->ne[3] != 1 ||
+       view->nb[0] != es || view->nb[1] != (size_t)D * es || view->nb[2] != cache->nb[1] ||
+       view->view_offs % cache->nb[1] != 0) {
+        return std::nullopt;
+    }
+    const int64_t row0 = view->view_offs / cache->nb[1];
+    if(D % 32 != 0 || n_kv % 32 != 0 || row0 % 32 != 0 || row0 + n_kv > cache->ne[1] || H < 3) {
+        return std::nullopt;
+    }
+    auto * meta = (ggml_tensor_extra_metalium *)cache->extra;
+    if(meta == nullptr || meta->is_row_folded() || meta->tensor == nullptr ||
+       meta->tensor->storage_type() != tt::tt_metal::StorageType::DEVICE ||
+       meta->tensor->layout() != ttnn::TILE_LAYOUT) {
+        return std::nullopt;
+    }
+    try {
+        tt::tt_metal::Tensor rows = *meta->tensor;   // [1, 1, kv_size, H * D]
+        if(row0 != 0 || n_kv != cache->ne[1]) {
+            const std::array<uint32_t, 4> begin{0, 0, (uint32_t)row0, 0};
+            const std::array<uint32_t, 4> end{1, 1, (uint32_t)(row0 + n_kv), (uint32_t)(D * H)};
+            const std::array<uint32_t, 4> step{1, 1, 1, 1};
+            rows = ggml_metalium_narrow_single_dim_or_slice(rows, begin, end, step);
+        }
+        // Split all H heads by treating the row as fused [q | k | v] = [H-2 | 1 | 1] heads.
+        auto [a, b, c] = ttnn::experimental::nlp_create_qkv_heads(
+            rows, std::nullopt, (uint32_t)(H - 2), 1u, /*transpose_k_heads=*/false, ttnn::DRAM_MEMORY_CONFIG);
+        return ttnn::concat(std::vector<tt::tt_metal::Tensor>{a, b, c}, 1);
+    } catch(const std::exception & e) {
+        static bool warned = false;
+        if(!warned) {
+            warned = true;
+            std::string what = e.what();
+            std::replace(what.begin(), what.end(), '\n', ' ');
+            fmt::println(stderr, "metalium: fast K/V head split unavailable: {}", what.substr(0, 600));
+        }
+        return std::nullopt;
+    }
+}
+
+static tt::tt_metal::Tensor ggml_metalium_realize_attn_kv(const ggml_tensor * t) {
+    if(auto r = ggml_metalium_realize_kv_heads(t)) {
+        return std::move(*r);
+    }
+    return *realize_ggml_view(t);
+}
+
+// Decode attention (one query token): ttnn's flash-decode kernel splits the KV sequence across cores,
+// where the prefill SDPA runs one core per head over the whole cache. Q is taken from before its
+// permute, since the decode op wants [1, B, n_head, D], which is exactly that layout; its output
+// [1, B, n_head, Dv] is already ggml's FLASH_ATTN_EXT output layout, so no transposes either way.
+// The ggml mask row (the same for all layers) is broadcast over the heads once per graph.
+static struct {
+    std::shared_ptr<tt::tt_metal::Tensor> tensor;
+    const ggml_tensor * node = nullptr;
+    uint64_t epoch = 0;
+    uint32_t heads = 0;
+    float scale = 0.f;
+} g_metalium_decode_mask;
+
+// Trimmed mask for the prefill SDPA path, likewise shared by all layers of a graph.
+static struct {
+    std::shared_ptr<tt::tt_metal::Tensor> tensor;
+    const ggml_tensor * node = nullptr;
+    uint64_t epoch = 0;
+    uint32_t sq = 0;
+} g_metalium_attn_mask;
+
+static void ggml_metalium_flash_attn_decode_release() {
+    g_metalium_decode_mask.tensor.reset();
+    g_metalium_decode_mask.node = nullptr;
+    g_metalium_attn_mask.tensor.reset();
+    g_metalium_attn_mask.node = nullptr;
+}
+
+static std::optional<tt::tt_metal::Tensor> ggml_metalium_flash_attn_decode(const ggml_tensor * dst, float scale) {
+    // GGML_METALIUM_SDPA_DECODE=0 falls back to the prefill SDPA for single-token queries.
+    static const bool enabled = []() {
+        const char * v = std::getenv("GGML_METALIUM_SDPA_DECODE");
+        return v == nullptr || std::string(v) != "0";
+    }();
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * v = dst->src[2];
+    const ggml_tensor * mask = dst->src[3];
+    if(!enabled || q->ne[1] != 1 || q->ne[3] != 1 || k->ne[3] != 1) {
+        return std::nullopt;
+    }
+    // q is PERMUTE(q_cur, 0, 2, 1, 3) with q_cur ne [D, n_head, 1]
+    const ggml_tensor * q_src = q->src[0];
+    if(q->op != GGML_OP_PERMUTE || q_src == nullptr || q_src->ne[0] != q->ne[0] || q_src->ne[1] != q->ne[2] ||
+       q_src->ne[2] != 1 || q_src->ne[3] != 1) {
+        return std::nullopt;
+    }
+    const uint32_t n_head = (uint32_t)q->ne[2];
+    const uint32_t n_kv = (uint32_t)k->ne[1];
+    // K chunk: as long as divides n_kv and keeps the per-core K/V/QK buffers in L1
+    // (a chunk of (c / 32) x (D / 32) tiles; 32 tiles is what D = 128 with c = 256 needs).
+    const uint32_t d_tiles = (uint32_t)((std::max(k->ne[0], v->ne[0]) + 31) / 32);
+    uint32_t k_chunk = 0;
+    for(uint32_t c : {256u, 128u, 64u, 32u}) {
+        if(n_kv % c == 0 && (c / 32) * d_tiles <= 32) { k_chunk = c; break; }
+    }
+    if(k_chunk == 0) {
+        return std::nullopt;
+    }
+
+    try {
+        auto qt = *realize_ggml_view(q_src);   // [1, 1, n_head, D]
+        auto kt = ggml_metalium_realize_attn_kv(k);   // [1, n_head_kv, n_kv, D]
+        auto vt = ggml_metalium_realize_attn_kv(v);
+        auto * device = qt.device();
+
+        auto & mslot = g_metalium_decode_mask;
+        const uint64_t epoch = ggml_metalium_graph_epoch();
+        if(mask != nullptr && (mslot.tensor == nullptr || mslot.node != mask || mslot.epoch != epoch ||
+                               mslot.heads != n_head || mslot.scale != scale)) {
+            auto mt = *realize_ggml_view(mask);    // [1, 1, Sq_pad, n_kv]
+            const auto ms = mt.logical_shape();
+            auto rm = mt.layout() == ttnn::TILE_LAYOUT ? ttnn::untilize(mt) : mt;
+            if(ms[2] != 1) {
+                const ttsl::SmallVector<uint32_t> begins{0u, 0u, 0u, 0u};
+                const ttsl::SmallVector<uint32_t> ends{(uint32_t)ms[0], (uint32_t)ms[1], 1u, (uint32_t)ms[3]};
+                const ttsl::SmallVector<uint32_t> steps{1u, 1u, 1u, 1u};
+                rm = ttnn::slice(rm, begins, ends, steps);
+            }
+            rm = ttnn::repeat(rm, ttnn::Shape({1, 1, n_head, 1}));
+            auto tiled = ttnn::tilize_with_zero_padding(rm);
+            if(tiled.dtype() != tt::tt_metal::DataType::BFLOAT16) {
+                tiled = ttnn::typecast(tiled, tt::tt_metal::DataType::BFLOAT16);
+            }
+            // The decode kernel adds the mask before the softmax scale, which it folds into the
+            // exp: exp((QK + mask - max) * scale). ggml means exp(QK * scale + mask - max), so
+            // pre-divide. A 0 / -inf causal mask is unchanged; ALiBi-style finite masks need it.
+            tiled = ttnn::multiply(tiled, 1.0f / scale);
+            // The kernel runs an online softmax over k_chunk-wide blocks. A block whose mask is
+            // -inf everywhere (cells of an earlier, longer sequence, or another sequence's cells)
+            // gets max = -inf and exp(-inf - -inf) = NaN, which poisons the result. A large finite
+            // value keeps such a block's weight at exactly zero after the cross-block rescale.
+            tiled = ttnn::clamp(tiled, -1e9f, std::numeric_limits<float>::max());
+            mslot.tensor = std::make_shared<tt::tt_metal::Tensor>(std::move(tiled));
+            mslot.node = mask;
+            mslot.epoch = epoch;
+            mslot.heads = n_head;
+            mslot.scale = scale;
+        }
+
+        ttnn::operations::transformer::SDPAProgramConfig pc{
+            .compute_with_storage_grid_size = device->compute_with_storage_grid_size(),
+            .sub_core_grids = std::nullopt,
+            .q_chunk_size = 0,
+            .k_chunk_size = k_chunk,
+            .exp_approx_mode = false,
+        };
+        return ttnn::transformer::scaled_dot_product_attention_decode(
+            qt, kt, vt,
+            /*is_causal=*/false,
+            mask != nullptr ? std::optional<const tt::tt_metal::Tensor>(*mslot.tensor) : std::nullopt,
+            /*cur_pos=*/std::vector<uint32_t>(),
+            /*cur_pos_tensor=*/std::nullopt,
+            /*attention_sink=*/std::nullopt,
+            scale,
+            /*sliding_window_size=*/std::nullopt,
+            /*memory_config=*/std::nullopt,
+            pc);
+    } catch(const std::exception & e) {
+        static bool warned = false;
+        if(!warned) {
+            warned = true;
+            std::string what = e.what();
+            std::replace(what.begin(), what.end(), '\n', ' ');
+            fmt::println(stderr, "metalium: decode SDPA unavailable, using prefill SDPA: {}", what.substr(0, 600));
+        }
+        return std::nullopt;
+    }
+}
+
 static void ggml_backend_metalium_flash_attn(ggml_backend_metalium_context * ctx, struct ggml_tensor * dst)
 {
     GGML_METALIUM_OP_SANITY_CHECK(dst);
@@ -2634,10 +3064,14 @@ static void ggml_backend_metalium_flash_attn(ggml_backend_metalium_context * ctx
         }
         return tensor;
     };
-    const ggml_tensor* q = follow_tensor_upstream(dst->src[0]);
-    const ggml_tensor* k = follow_tensor_upstream(dst->src[1]);
-    const ggml_tensor* v = follow_tensor_upstream(dst->src[2]);
-    const ggml_tensor* mask = follow_tensor_upstream(dst->src[3]);
+    // Check the op's actual inputs. In real models src0..2 are PERMUTEd views; the tensors upstream
+    // of the permute have the head and sequence dims swapped, so checking (or feeding) those mixes
+    // up n_head with n_tokens (it only looks right when they happen to be equal).
+    GGML_UNUSED(follow_tensor_upstream);
+    const ggml_tensor* q = dst->src[0];
+    const ggml_tensor* k = dst->src[1];
+    const ggml_tensor* v = dst->src[2];
+    const ggml_tensor* mask = dst->src[3];
 
     std::array<float, 3> params;
     memcpy(params.data(), dst->op_params, sizeof(float) * 3);
@@ -2652,28 +3086,52 @@ static void ggml_backend_metalium_flash_attn(ggml_backend_metalium_context * ctx
     //   k ne[Dk, Nkv, n_head_kv, ne3] -> kt [B, n_head_kv, Sk, Dh]
     //   v ne[Dv, Nkv, n_head_kv, ne3] -> vt [B, n_head_kv, Sk, Dv]   (ggml V not transposed -> matches)
     //   mask ne[Nkv, Nq_pad, m2, m3] -> mt [Bm, NHm, Sq_pad, Sk]
+    // The PERMUTE in each input is realized by realize_ggml_view, giving SDPA's [B, nh, S, D] order.
     // realize_ggml_view already hands back BFLOAT16 tensors (f32/f16 -> bf16),
     // which is exactly what SDPA accepts. GQA (n_head % n_head_kv == 0) is handled
     // natively by SDPA, so K/V are passed without manual head broadcasting.
+    if(auto res = ggml_metalium_flash_attn_decode(dst, scale)) {
+        ggml_metalium_store_tensor(dst_meta, std::move(*res));
+        return;
+    }
+
     auto qt = *realize_ggml_view(q);
-    auto kt = *realize_ggml_view(k);
-    auto vt = *realize_ggml_view(v);
+    auto kt = ggml_metalium_realize_attn_kv(k);
+    auto vt = ggml_metalium_realize_attn_kv(v);
 
     const uint32_t Sq = qt.logical_shape()[2];
 
+    // The mask node is shared by every layer's attention: trim it once per graph.
+    auto & mask_slot = g_metalium_attn_mask;
     std::optional<ttnn::Tensor> mask_tensor;
-    if(mask) {
+    if(mask && mask_slot.tensor != nullptr && mask_slot.node == mask &&
+       mask_slot.epoch == ggml_metalium_graph_epoch() && mask_slot.sq == Sq) {
+        mask_tensor = *mask_slot.tensor;
+    } else if(mask) {
         auto mt = *realize_ggml_view(mask);
         // ggml pads the mask query-rows to GGML_KQ_MASK_PAD; the prefill op
         // requires mask Sq == Q Sq, so trim the padded rows.
         const auto ms = mt.logical_shape();
         if((uint32_t)ms[2] != Sq) {
-            mt = ggml_metalium_narrow_single_dim_or_slice(mt,
-                ttsl::SmallVector<uint32_t>{0u, 0u, 0u, 0u},
-                ttsl::SmallVector<uint32_t>{(uint32_t)ms[0], (uint32_t)ms[1], Sq, (uint32_t)ms[3]},
-                ttsl::SmallVector<uint32_t>{1u, 1u, 1u, 1u});
+            const ttsl::SmallVector<uint32_t> begins{0u, 0u, 0u, 0u};
+            const ttsl::SmallVector<uint32_t> ends{(uint32_t)ms[0], (uint32_t)ms[1], Sq, (uint32_t)ms[3]};
+            const ttsl::SmallVector<uint32_t> steps{1u, 1u, 1u, 1u};
+            if(Sq % 32 == 0) {
+                mt = ggml_metalium_narrow_single_dim_or_slice(mt, begins, ends, steps);
+            } else {
+                // Slicing a TILE tensor to a partial tile of rows faults on device; do the trim in
+                // ROW_MAJOR (cheap: the mask is only Sq_pad x n_kv) and re-tilize. SDPA ignores the
+                // zero rows tilize pads back in, since they lie beyond Q's logical Sq.
+                auto rm = mt.layout() == ttnn::TILE_LAYOUT ? ttnn::untilize(mt) : mt;
+                rm = ttnn::slice(rm, begins, ends, steps);
+                mt = ttnn::tilize_with_zero_padding(rm);
+            }
         }
         mask_tensor = mt;
+        mask_slot.tensor = std::make_shared<tt::tt_metal::Tensor>(mt);
+        mask_slot.node = mask;
+        mask_slot.epoch = ggml_metalium_graph_epoch();
+        mask_slot.sq = Sq;
     }
 
     // ggml always supplies an additive mask with causality baked in -> use the
@@ -2706,7 +3164,14 @@ static const char * ggml_backend_metalium_name(ggml_backend_t backend) {
 }
 
 static void ggml_backend_metalium_free(ggml_backend_t backend) {
+    if(g_debug_flags.op_timing) {
+        g_metalium_op_timing.print();
+    }
+    if(g_debug_flags.host_timing) {
+        g_metalium_host_timing.print();
+    }
     ggml_backend_metalium_context * ctx = (ggml_backend_metalium_context *)backend->context;
+    ggml_metalium_flash_attn_decode_release();
     // Release captured traces HERE (backend free runs while the program is alive), NOT at
     // atexit. Trace buffer deallocation calls GraphTracker::track_deallocate, which reads a
     // thread_local that is already destroyed during static teardown -> UAF segfault.
@@ -2836,6 +3301,7 @@ static void ggml_backend_metalium_buffer_set_tensor(ggml_backend_buffer_t buffer
                                                 const void *data, size_t offset,
                                                 size_t size)
 {
+    ggml_metalium_host_timer host_timer{"set_tensor", size};
     // Here's the general logic of set_tensor
     // 1. Make a flat buffer and copy the data into it
     //    - If the data is quantized, convert it to BFLOAT16
@@ -2856,6 +3322,20 @@ static void ggml_backend_metalium_buffer_set_tensor(ggml_backend_buffer_t buffer
         ggml_backend_metalium_set_tensor_folded(bufctx, tensor, meta, data, offset, size);
         return;
     }
+
+    // Partial write (e.g. llama_state_seq_set_data restoring a range of KV cells): read the whole
+    // tensor back, patch the range on the host and upload it again. Slow, but only used for state
+    // restore, never on the decode path.
+    if(tensor->view_src == NULL && (offset != 0 || size != ggml_nbytes(tensor))) {
+        GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
+        std::vector<uint8_t> full(ggml_nbytes(tensor), 0);
+        if(meta->tensor != nullptr || meta->sharded_weight != nullptr) {
+            buffer->iface.get_tensor(buffer, tensor, full.data(), 0, full.size());
+        }
+        memcpy(full.data() + offset, data, size);
+        ggml_backend_metalium_buffer_set_tensor(buffer, tensor, full.data(), 0, full.size());
+        return;
+    }
     GGML_ASSERT(offset == 0);
 
     // Make sure we are not writing to a view tensor
@@ -2863,6 +3343,11 @@ static void ggml_backend_metalium_buffer_set_tensor(ggml_backend_buffer_t buffer
         || tensor->view_src != NULL) {
         // FIXME: Reenable this when got time
         // fprintf(stderr, "Warning: Metalium set_tensor() does not work with tensor views\n");
+        return;
+    }
+
+    // Model weights for matmuls go straight to their DRAM-sharded [K, N] layout.
+    if(ttggml::upload_sharded_weight(tensor, data, bufctx->device.get(), ggml2tt_type(ggtype, bufctx->device->arch()))) {
         return;
     }
 
@@ -2885,6 +3370,20 @@ static void ggml_backend_metalium_buffer_set_tensor(ggml_backend_buffer_t buffer
         storage = host_data_to_tt_host_buffer<int, uint32_t>((const int*)data, size / sizeof(int));
         intermidiate_type = tt::tt_metal::DataType::UINT32;
         tilize = false; // Integer tensors are indices - operations will want them untiled
+    }
+    else if (ggtype == GGML_TYPE_I64) {
+        // llama.cpp passes SET_ROWS/GET_ROWS row indices (e.g. KV-cache slots) as I64. TT has no 64-bit
+        // integer type, so narrow to 32 bits; row indices always fit.
+        const size_t n = size / sizeof(int64_t);
+        const int64_t* src64 = (const int64_t*)data;
+        std::vector<int> narrowed(n);
+        for (size_t i = 0; i < n; i++) {
+            GGML_ASSERT(src64[i] >= 0 && src64[i] <= INT32_MAX && "Metalium: I64 index does not fit in 32 bits");
+            narrowed[i] = (int)src64[i];
+        }
+        storage = host_data_to_tt_host_buffer<int, uint32_t>(narrowed.data(), n);
+        intermidiate_type = tt::tt_metal::DataType::UINT32;
+        tilize = false;
     }
     else if (ggml_is_quantized(ggtype)) {
         // Even though in theory transfering BFP16 to device uses much less bandwidth then FP32. GGML nativly have support
@@ -2959,6 +3458,9 @@ static void ggml_backend_metalium_buffer_set_tensor(ggml_backend_buffer_t buffer
     GGML_ASSERT(t.dtype() == final_type);
     GGML_ASSERT(ggml_tt_tensors_shape_equal(tensor, t));
     GGML_ASSERT(t.layout() == (tilize ? tt::tt_metal::Layout::TILE : tt::tt_metal::Layout::ROW_MAJOR));
+    // New contents: any sharded copy of the old weight is stale.
+    meta->sharded_weight.reset();
+    meta->sharded_weight_failed = false;
     ggml_metalium_store_tensor(meta, std::move(t));
 }
 
@@ -2968,6 +3470,7 @@ static void ggml_backend_metalium_buffer_get_tensor(ggml_backend_buffer_t buffer
                                                 size_t size)
 {
     GGML_UNUSED(buffer);
+    ggml_metalium_host_timer host_timer{"get_tensor", size};
     // Here's the general logic of get_tensor
     // 1. Get the TT tensor from the metadata
     // 2. If the TT tensor is quantized, cast it to BFLOAT16
@@ -2983,8 +3486,15 @@ static void ggml_backend_metalium_buffer_get_tensor(ggml_backend_buffer_t buffer
             return;
         }
     }
-    GGML_ASSERT(size == ggml_nbytes(tensor));
-    GGML_UNUSED(offset);
+    // Partial read (e.g. llama_state_seq_get_data saving a range of KV cells): read the whole tensor
+    // and copy the range out. Only used for state save, never on the decode path.
+    if(offset != 0 || size != ggml_nbytes(tensor)) {
+        GGML_ASSERT(offset + size <= ggml_nbytes(tensor));
+        std::vector<uint8_t> full(ggml_nbytes(tensor));
+        ggml_backend_metalium_buffer_get_tensor(buffer, tensor, full.data(), 0, full.size());
+        memcpy(data, full.data() + offset, size);
+        return;
+    }
 
     // ggml_backend_metalium_buffer_context * ctx = (ggml_backend_metalium_buffer_context *)buffer->context;
 
@@ -3041,6 +3551,18 @@ static void ggml_backend_metalium_buffer_get_tensor(ggml_backend_buffer_t buffer
 
     // TODO: Proper handling of data types
     GGML_ASSERT(dst_ggtype != GGML_TYPE_F64 && dst_ggtype != GGML_TYPE_I16 && dst_ggtype != GGML_TYPE_I8);
+    if(dst_ggtype == GGML_TYPE_I64) {
+        // I64 indices live on device as UINT32 (see set_tensor); widen on the way back.
+        GGML_ASSERT(t->dtype() == tt::tt_metal::DataType::UINT32);
+        const size_t n = ggml_nelements(tensor);
+        std::vector<int> narrowed(n);
+        copy_tt_tensor_to_host_pointer<uint32_t>(*t, narrowed.data(), GGML_TYPE_I32);
+        int64_t* dst64 = (int64_t*)data;
+        for (size_t i = 0; i < n; i++) {
+            dst64[i] = narrowed[i];
+        }
+        return;
+    }
     switch(t->dtype()) {
         case tt::tt_metal::DataType::BFLOAT16:
             copy_tt_tensor_to_host_pointer<bfloat16>(*t, (float*)data, dst_ggtype);
@@ -3123,6 +3645,7 @@ ggml_backend_metalium_buffer_cpy_tensor(ggml_backend_buffer_t buffer,
     ggml_tensor_extra_metalium * src_meta = (ggml_tensor_extra_metalium *)src->extra;
     ggml_tensor_extra_metalium * dst_meta = (ggml_tensor_extra_metalium *)dst->extra;
 
+    ggml_metalium_restore_weight(src);
     tt::tt_metal::Tensor& src_tensor = *src_meta->tensor;
 
     tt::tt_metal::Tensor ret = ttnn::identity(src_tensor);
@@ -3245,6 +3768,7 @@ struct MetaliumReleaseScheduler {
 struct metalium_trace_exec_state {
     uint64_t passes = 0;                        ///< Number of times this signature has been seen.
     bool captured = false;                      ///< Whether the trace has been captured (=> replay).
+    int8_t traceable = -1;                      ///< -1 unknown, 0 too large to trace, 1 traced.
     ttnn::MeshTraceId tid = ttnn::MeshTraceId{0}; ///< Handle to the captured trace on the device.
     // Captured per-node device tensors, by node index.
     // @note The backend allocates a fresh node->extra every pass, so replay must re-bind these;
@@ -3382,12 +3906,32 @@ uint64_t metalium_graph_key(const ggml_cgraph* g) {
 }
 
 /// TTNN capture/replay for a single graph_compute call
+// Whether every computed tensor of the graph stays under GGML_METALIUM_TRACE_MAX_NODE_MB
+// (default 16; 0 traces every graph).
+static bool metalium_trace_graph_is_small(const ggml_cgraph * cgraph) {
+    static const size_t limit = [] {
+        const char * v = std::getenv("GGML_METALIUM_TRACE_MAX_NODE_MB");
+        return (size_t)(v != nullptr && *v != '\0' ? std::strtoull(v, nullptr, 10) : 16) << 20;
+    }();
+    if(limit == 0) {
+        return true;
+    }
+    for(int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if(!is_view(node) && ggml_nbytes(node) > limit) {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct metalium_trace_dispatch {
     ggml_cgraph* graph = nullptr;
     ttnn::MeshDevice* mesh = nullptr;
     MetaliumBackendRuntime * runtime = nullptr;
     metalium_trace_exec_state* state = nullptr;
     bool capturing = false;
+    bool skipped = false;                       ///< Graph not traced (too large); runs eagerly.
 
     // Re-attach the captured per-node device tensors onto this pass's nodes, by node index.
     // @note ggml hands every node a fresh null-bound extra each pass and only the node loop binds
@@ -3507,21 +4051,43 @@ struct metalium_trace_dispatch {
     //   pass 3+ replay. Every graph is eligible while tracing is on -- the test drives which graphs
     //   reach here; real-model n_tokens gating is a later rung.
     bool begin(ggml_backend_metalium_context* ctx, ggml_cgraph* cgraph) {
-        if(!g_metalium_trace_enabled) return false;
+        if(!g_metalium_trace_enabled || g_debug_flags.op_timing) return false;
         graph = cgraph;
         mesh  = ctx->device->get_mesh_device().get();
         runtime = ctx->runtime;
         // uid is OPTIONAL and some times not set. We use it if present, else fall back to a signature
         // of the graph's topology and node ops (slow).
-        uint64_t key = cgraph->uid != 0 ? cgraph->uid : metalium_trace_graph_signature(cgraph);
+        uint64_t key;
+        {
+            ggml_metalium_host_timer t{cgraph->uid != 0 ? "  trace: key (uid)" : "  trace: key (graph signature)", 0};
+            key = cgraph->uid != 0 ? cgraph->uid : metalium_trace_graph_signature(cgraph);
+        }
         state = &runtime->trace_exec_states[key];
+        // Trace only graphs whose activations are small. A trace keeps the buffers of the pass it
+        // recorded on the device for as long as it lives, and one is kept per graph shape: for a
+        // prompt graph of a large model those run to hundreds of MB, and on a nearly full card the
+        // capture then hangs. Prompt graphs are dominated by compute, so they gain little from a
+        // trace anyway; decode graphs, where host overhead matters, stay traced.
+        if(state->traceable < 0) {
+            state->traceable = metalium_trace_graph_is_small(cgraph) ? 1 : 0;
+        }
+        if(state->traceable == 0) {
+            skipped = true;
+            return false;
+        }
         state->passes++;
 
         if(state->captured) {
             // Lazy init to reduce overhead setting up reply
             if(!state->replay_plan_built) build_replay_plan();
-            replay_inject();                    // inject freshly-fed inputs at their baked addresses
-            ttnn::operations::trace::execute_trace(mesh, state->tid, std::nullopt, /*blocking*/false);
+            {
+                ggml_metalium_host_timer t{"  trace: inject inputs", 0};
+                replay_inject();                    // inject freshly-fed inputs at their baked addresses
+            }
+            {
+                ggml_metalium_host_timer t{"  trace: execute_trace", 0};
+                ttnn::operations::trace::execute_trace(mesh, state->tid, std::nullopt, /*blocking*/false);
+            }
             replay_rebind();
             return true;
         }
@@ -3540,8 +4106,8 @@ struct metalium_trace_dispatch {
     // @note Capture only RECORDS the command stream -- it does not run on device -- so we
     //   execute_trace once here to populate this pass's outputs, matching a normal eager compute.
     void finish() {
-        // Tracing off (begin() returned before binding graph): nothing to settle.
-        if(!g_metalium_trace_enabled) return;
+        // Tracing off (begin() returned before binding graph), or this graph is not traced.
+        if(!g_metalium_trace_enabled || g_debug_flags.op_timing || skipped) return;
         if(!capturing) {
             pin_inputs(/*may_populate*/false);
             return;
@@ -3599,6 +4165,9 @@ static uint64_t metalium_reorder_estimated_device_bytes(const ggml_tensor * tens
     if(tensor == nullptr || ggml_nelements(tensor) == 0) {
         return 0;
     }
+    // DRAM channel count used to estimate interleaved row-major padding: Wormhole B0 has 12
+    // banks exposed as 6 channels, Blackhole p150 exposes 8. (p100a has fewer enabled channels;
+    // this is only an allocation-size estimate, so over-estimating is safe.)
     const int64_t memory_channels = arch == tt::ARCH::WORMHOLE_B0 ? 6 : 8;
     // integer types are allocated row major, but TT flavored row major
     if(is_integer_type(tensor->type)) {
@@ -3918,6 +4487,53 @@ static bool metalium_reorder_split(ggml_backend_metalium_context * ctx, ggml_cgr
         }
     }
 
+    // Ops that write into a view (SET_ROWS / CPY into the KV cache, ...) mutate their base buffer
+    // without being a source of the ops that later read it (attention reads its own view of the
+    // cache). Keep every access to such a base in its original order relative to its writes, or
+    // the reorder can run attention before the new token's K/V are stored.
+    {
+        struct base_state {
+            int last_write = -1;
+            std::vector<int> reads_since_write;
+        };
+        std::unordered_map<ggml_tensor *, base_state> bases;
+        auto writes_into_view = [](const ggml_tensor * t) {
+            return t->view_src != nullptr && t->op != GGML_OP_NONE && t->op != GGML_OP_VIEW &&
+                t->op != GGML_OP_RESHAPE && t->op != GGML_OP_TRANSPOSE && t->op != GGML_OP_PERMUTE;
+        };
+        // Bases some op in this graph writes into; only their accesses need ordering.
+        std::unordered_set<ggml_tensor *> written;
+        for(ggml_tensor * node : nodes) {
+            if(writes_into_view(node)) {
+                written.insert(metalium_release_resolve_view(node));
+            }
+        }
+        for(int i = 0; i < (int)nodes.size() && !written.empty(); i++) {
+            ggml_tensor * node = nodes[i];
+            for(int j = 0; j < GGML_MAX_SRC; j++) {
+                if(node->src[j] == nullptr) {
+                    continue;
+                }
+                ggml_tensor * base = metalium_release_resolve_view(node->src[j]);
+                if(!written.contains(base)) {
+                    continue;
+                }
+                base_state & st = bases[base];
+                metalium_reorder_add_edge(plan, st.last_write, i, edges);
+                st.reads_since_write.push_back(i);
+            }
+            if(writes_into_view(node)) {
+                base_state & st = bases[metalium_release_resolve_view(node)];
+                metalium_reorder_add_edge(plan, st.last_write, i, edges);
+                for(int r : st.reads_since_write) {
+                    metalium_reorder_add_edge(plan, r, i, edges);
+                }
+                st.reads_since_write.clear();
+                st.last_write = i;
+            }
+        }
+    }
+
     auto global_use_count = [&](const ggml_tensor * t) -> int32_t {
         size_t pos = ggml_hash_find(&cgraph->visited_hash_set, t);
         if(pos == GGML_HASHSET_FULL || !ggml_bitset_get(cgraph->visited_hash_set.used, pos)) {
@@ -4081,6 +4697,29 @@ static void metalium_release_finalize_schedule(MetaliumReleaseScheduler & sched,
 
 static enum ggml_status ggml_backend_metalium_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     ggml_backend_metalium_context * ctx = (ggml_backend_metalium_context *)backend->context;
+    g_metalium_graph_epoch++;
+
+    struct graph_timer {
+        ggml_backend_metalium_context * ctx;
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ~graph_timer() {
+            if(g_debug_flags.host_timing && !g_debug_flags.op_timing) {
+                const auto t1 = std::chrono::steady_clock::now();
+                g_metalium_host_timing.add("graph_compute (host enqueue)",
+                    std::chrono::duration<double, std::milli>(t1 - t0).count());
+                tt::tt_metal::distributed::Finish(ctx->device->get_mesh_device()->mesh_command_queue());
+                g_metalium_host_timing.add("device drain after graph",
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count());
+                return;
+            }
+            if(!g_debug_flags.op_timing) {
+                return;
+            }
+            tt::tt_metal::distributed::Finish(ctx->device->get_mesh_device()->mesh_command_queue());
+            g_metalium_op_timing.graph_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            g_metalium_op_timing.graphs++;
+        }
+    } graph_timer_guard{ctx};
 
     const bool release_activations = g_debug_flags.release_activations;
     MetaliumReleaseScheduler & release_sched = ctx->runtime->release_sched;
@@ -4130,8 +4769,11 @@ static enum ggml_status ggml_backend_metalium_graph_compute(ggml_backend_t backe
         }
 
         // std::cout << ggml_op_name(node->op) << " node " << node->name << " with address " << node->data << std::endl;
+        const auto op_t0 = std::chrono::steady_clock::now();
+        bool op_lowered = false;
         if (ctx->compiler != nullptr && ctx->compiler->tryLowerNode(ctx, node)) {
             // handled by the graph compiler
+            op_lowered = true;
         } else switch (node->op) {
             case GGML_OP_UNARY: {
                 ggml_unary_op unary_op = ggml_get_unary_op(node);
@@ -4287,6 +4929,11 @@ static enum ggml_status ggml_backend_metalium_graph_compute(ggml_backend_t backe
             default:
                 fprintf(stderr, "%s: unsupported op %s\n", __func__, ggml_op_desc(node));
                 GGML_ASSERT(false);
+        }
+        if(g_debug_flags.op_timing) {
+            tt::tt_metal::distributed::Finish(ctx->device->get_mesh_device()->mesh_command_queue());
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - op_t0).count();
+            g_metalium_op_timing.add(node, op_lowered, ms);
         }
         ggml_tensor_extra_metalium* meta = (ggml_tensor_extra_metalium*)node->extra;
         // std::cout << "Executed " << ggml_op_desc(node) << " with address " << node->data << " and shape " << meta->tensor->logical_shape() << ", GGML wants " << node->ne[0] << " " << node->ne[1] << " " << node->ne[2] << " " << node->ne[3] << std::endl;
@@ -4452,8 +5099,85 @@ static bool ggml_backend_metalium_device_supports_op(ggml_backend_dev_t device, 
 }
 
 
+// realize_ggml_view() realizes a GGML_OP_VIEW through one of several paths: a reshape (offset 0, same
+// element count), a flat sub-range (1-D source or 1-D contiguous view), a row-aligned flat range, or
+// a generic rectangular ttnn::slice. Only the last two can be handed indices the device rejects (a
+// view that starts mid-row and runs into the next row makes ttnn::slice abort). Mirror those checks
+// here so such ops fall back to the CPU instead of crashing.
+static bool ggml_metalium_view_is_realizable(const struct ggml_tensor * t) {
+    const struct ggml_tensor * src = t->src[0];
+    if (src == nullptr) {
+        return true;
+    }
+    const size_t offset = t->view_offs;
+    // reshape written as a view
+    if (offset == 0 && ggml_nelements(src) == ggml_nelements(t)) {
+        return true;
+    }
+    // flat 1-D source sliced then reshaped
+    if (ggml_n_dims(src) == 1 && ggml_n_dims(t) > 1) {
+        return offset / ggml_type_size(src->type) + ggml_nelements(t) <= ggml_nelements(src);
+    }
+    // 1-D contiguous sub-range of a contiguous source
+    if (ggml_n_dims(t) == 1 && ggml_is_contiguous(t) && ggml_is_contiguous(src)) {
+        return offset / ggml_type_size(src->type) + ggml_nelements(t) <= ggml_nelements(src);
+    }
+    // per-dim slice parameters, exactly as realize_ggml_view() derives them
+    size_t start[GGML_MAX_DIMS], step[GGML_MAX_DIMS];
+    bool any_zero_step = false;
+    size_t remaining = offset;
+    for (int i = GGML_MAX_DIMS - 1; i >= 0; i--) {
+        if (src->nb[i] == 0) {
+            return false;
+        }
+        start[i] = remaining / src->nb[i];
+        step[i]  = t->nb[i] / src->nb[i];
+        any_zero_step |= step[i] == 0;
+        remaining %= src->nb[i];
+    }
+    // contiguous view whose per-dim step degenerated: realized as a row-aligned flat range
+    if (ggml_is_contiguous(t) && any_zero_step) {
+        const struct ggml_tensor * root = t->view_src != nullptr ? t->view_src : src;
+        const size_t row = (size_t)root->ne[0];
+        const size_t off_e = offset / ggml_type_size(src->type);
+        return row != 0 && off_e % row == 0 && (size_t)ggml_nelements(t) % row == 0;
+    }
+    // generic rectangular slice: every dim must stay inside the source
+    if (remaining != 0) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+        if (step[i] == 0 || start[i] + (size_t)t->ne[i] * step[i] > (size_t)src->ne[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool ggml_metalium_view_is_sliceable(const struct ggml_tensor * t) {
+    for (; t != nullptr; t = t->src[0]) {
+        if (t->op == GGML_OP_VIEW) {
+            if (!ggml_metalium_view_is_realizable(t)) {
+                return false;
+            }
+        } else if (t->op != GGML_OP_RESHAPE && t->op != GGML_OP_PERMUTE && t->op != GGML_OP_TRANSPOSE) {
+            return true;
+        }
+    }
+    return true;
+}
+
 static bool ggml_backend_metalium_device_supports_op_internal(ggml_backend_dev_t device, const struct ggml_tensor * op) {
     GGML_ASSERT(op != NULL);
+    for (int i = -1; i < GGML_MAX_SRC; i++) {
+        const struct ggml_tensor * t = i < 0 ? op : op->src[i];
+        if (i >= 0 && t == nullptr) {
+            break;
+        }
+        if (!ggml_metalium_view_is_sliceable(t)) {
+            return false;
+        }
+    }
     const struct ggml_tensor * src0 = op->src[0];
     const struct ggml_tensor * src1 = op->src[1];
     ggml_backend_metalium_device_context * ctx = (ggml_backend_metalium_device_context *)device->context;
@@ -4605,6 +5329,7 @@ static bool ggml_backend_metalium_device_supports_buft(ggml_backend_dev_t dev, g
 
 static void ggml_backend_metalium_synchronize(ggml_backend_t backend)
 {
+    ggml_metalium_host_timer host_timer{"synchronize", 0};
     ggml_backend_metalium_context * ctx = (ggml_backend_metalium_context *)backend->context;
     tt::tt_metal::distributed::Finish(ctx->device->get_mesh_device()->mesh_command_queue());
 }
@@ -4765,26 +5490,118 @@ static const ggml_backend_device_i ggml_backend_metalium_device_interface = {
 static std::vector<std::unique_ptr<ggml_backend_device>> g_backend_device_holder;
 static std::vector<std::unique_ptr<ggml_backend_metalium_device_context>> g_backend_device_context_holder;
 
-static std::vector<std::shared_ptr<ttnn::MeshDevice>> g_metalium_open_devices;
-static void ggml_metalium_close_all_devices() {
-    for (auto& dev : g_metalium_open_devices) {
-        if (dev) {
+// Opening a device takes UMD's per-chip CHIP_IN_USE lock, a pthread mutex that only the thread
+// holding it may unlock. tt-metal releases it when its MetalContext is destroyed, by default in an
+// atexit handler on whichever thread exits. Hosts like mesh-llm load the backend on a worker
+// thread and exit from another one, so the unlock failed with EPERM and aborted the process at
+// shutdown. tt-metal takes the lock the first time its MetalContext is used, so the whole backend
+// registration (the first tt-metal call) runs on one thread that lives until exit; at exit that
+// thread closes the devices and destroys the MetalContext. Other threads only submit work.
+class metalium_device_owner {
+public:
+    static metalium_device_owner & get() {
+        static metalium_device_owner * owner = new metalium_device_owner;  // outlives static teardown
+        return *owner;
+    }
+
+    // Runs fn on the owner thread and waits; exceptions are rethrown on the caller's thread.
+    void run(std::function<void()> fn) {
+        if (std::this_thread::get_id() == thread_.get_id()) {
+            fn();
+            return;
+        }
+        auto task = std::make_shared<std::packaged_task<void()>>(std::move(fn));
+        auto result = task->get_future();
+        post([task] { (*task)(); });
+        result.get();
+    }
+
+    std::shared_ptr<ttnn::MeshDevice> open(const std::function<std::shared_ptr<ttnn::MeshDevice>()> & fn) {
+        std::shared_ptr<ttnn::MeshDevice> device;
+        run([&] { device = fn(); });
+        std::lock_guard<std::mutex> lock(mutex_);
+        devices_.push_back(device);
+        return device;
+    }
+
+    // At exit: close every device on the owner thread and stop it.
+    void close_all() {
+        std::promise<void> done;
+        auto finished = done.get_future();
+        post([this, &done] {
+            std::vector<std::shared_ptr<ttnn::MeshDevice>> devices;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                devices.swap(devices_);
+            }
+            for (auto & dev : devices) {
+                try {
+                    ttnn::close_device(*dev);
+                } catch (const std::exception & e) {
+                    fmt::println(stderr, "metalium: closing the device failed: {}", e.what());
+                }
+            }
+            // tt-metal otherwise tears its context (and the chip lock) down in its own atexit
+            // handler, on whichever thread exits. Do it here, on the thread that took the lock.
             try {
-                ttnn::close_device(*dev);
+                tt::tt_metal::detail::ReleaseOwnership();
+            } catch (const std::exception & e) {
+                fmt::println(stderr, "metalium: releasing the device failed: {}", e.what());
             }
-            catch (...) {
-                // We are at process teardown; nothing useful to do with an exception here.
+            done.set_value();
+        });
+        finished.wait();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+        }
+        cv_.notify_one();
+        thread_.join();
+    }
+
+private:
+    metalium_device_owner() : thread_([this] { run(); }) {}
+
+    void post(std::function<void()> job) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            jobs_.push_back(std::move(job));
+        }
+        cv_.notify_one();
+    }
+
+    void run() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (true) {
+            cv_.wait(lock, [this] { return stop_ || !jobs_.empty(); });
+            if (jobs_.empty()) {
+                return;  // stop_
             }
+            auto job = std::move(jobs_.front());
+            jobs_.pop_front();
+            lock.unlock();
+            job();
+            lock.lock();
         }
     }
-    g_metalium_open_devices.clear();
+
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<std::function<void()>> jobs_;
+    std::vector<std::shared_ptr<ttnn::MeshDevice>> devices_;
+    bool stop_ = false;
+    std::thread thread_;
+};
+
+static void ggml_metalium_close_all_devices() {
+    metalium_device_owner::get().close_all();
 }
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_metalium_reg()
 {
     static ggml_backend_reg reg;
     static std::once_flag once;
-    std::call_once(once, [&]() {
+    std::call_once(once, [&]() { metalium_device_owner::get().run([&]() {
         // TTNN's tilize/untilize ops read the (trivial) tile spec out of ROW_MAJOR input tensors,
         // which spams a "extract tile information out of a ROW MAJOR layout" deprecation warning
         // (tt-metal #18536) on every tensor upload. The warning is internal to TTNN and harmless
@@ -4854,19 +5671,24 @@ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_metalium_reg()
         // allocates per-op (like ours) accumulates and OOMs. So when tracing is on, use 0; else keep
         // tt-metal's default. Read the runtime flag (a test may have flipped it on before open).
         const size_t trace_region_size = g_metalium_trace_enabled ? 0 : DEFAULT_TRACE_REGION_SIZE;
-        if(mesh_env == NULL) {
-            device = ttnn::open_mesh_device(device_id, DEFAULT_L1_SMALL_SIZE, trace_region_size);
-        }
-        else {
-            device = ttnn::distributed::open_mesh_device(mesh_shape, DEFAULT_L1_SMALL_SIZE, trace_region_size, 2, tt::tt_metal::DispatchCoreType::ETH);
-        }
-        g_metalium_open_devices.push_back(device);
-        std::atexit(ggml_metalium_close_all_devices); // track and kill on eexit
+        device = metalium_device_owner::get().open([&]() {
+            if(mesh_env == NULL) {
+                return ttnn::open_mesh_device(device_id, DEFAULT_L1_SMALL_SIZE, trace_region_size);
+            }
+            return ttnn::distributed::open_mesh_device(mesh_shape, DEFAULT_L1_SMALL_SIZE, trace_region_size, 2, tt::tt_metal::DispatchCoreType::ETH);
+        });
+        // Registered after the open, so it runs before tt-metal's own static teardown.
+        std::atexit(ggml_metalium_close_all_devices);
         if(!g_debug_flags.disable_program_cache) {
             ttnn::enable_program_cache(*device);
         }
-        // Limit device support to the ones I own (GS is removed as TTNN dropped support)
-        GGML_ASSERT(device->arch() == tt::ARCH::WORMHOLE_B0);
+        // Supported: Wormhole B0 and Blackhole (p100a/p150a/p150b/p300). Grayskull was removed
+        // as TTNN dropped support.
+        if(device->arch() != tt::ARCH::WORMHOLE_B0 && device->arch() != tt::ARCH::BLACKHOLE) {
+            GGML_LOG_ERROR("Metalium: unsupported Tenstorrent architecture %s on device %d\n",
+                tt::arch_to_str(device->arch()).c_str(), device_id);
+            GGML_ABORT("Metalium: unsupported Tenstorrent architecture");
+        }
         dev_ctx->device = device;
         dev_ctx->device_id = device_id;
         dev_ctx->name = "METALIUM" + std::to_string(device_id);
@@ -4911,6 +5733,6 @@ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_metalium_reg()
             /* .interface   = */ ggml_backend_metalium_reg_interface,
             /* .context     = */ ctx.get()
         };
-    });
+    }); });
     return &reg;
 }

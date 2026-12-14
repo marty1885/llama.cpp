@@ -36,7 +36,9 @@ namespace {
 using namespace sfpi;
 inline void wkv7_gen_const(int which, int cl) {
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(0);
+#ifndef ARCH_BLACKHOLE // Blackhole SFPU instructions address all 8 addr mods directly
     math::set_addr_mod_base();
+#endif
     TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::MATH);
     for (int k = 0; k < 32; k++) {
         const int col_base = ((k >> 3) & 1) * 16 + (k & 1);

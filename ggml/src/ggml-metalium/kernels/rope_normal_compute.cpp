@@ -103,7 +103,9 @@ inline void rope_face(int pos, int D, int vec_offset, int face)
 inline void rope_tile(int pos, int D, int vec_offset)
 {
     math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(0);
+#ifndef ARCH_BLACKHOLE // Blackhole SFPU instructions address all 8 addr mods directly
     math::set_addr_mod_base(); // dst_reg[] addressing below uses addr mods 4..7; dropped in the new-SDK port
+#endif
     TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::MATH);
 
     #ifdef HAS_FREQ_FACTOR
